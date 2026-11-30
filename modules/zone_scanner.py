@@ -10647,6 +10647,7 @@ def _decide(dec, frames, price, spread, news, server_time, live,
         explicit_h1_conflict=bool(ctx.get("has_conflict")),
         explicit_m30_conflict=bool(ctx.get("m30_conflict")),
         preferred_zone_id=prior_tf_focus.get("zone_id") if prior_tf_focus else None,
+        tracker=tracker_for_focus,
     )
     tf_candidate = tf_res.get("best_candidate") or {}
     tf_id = tf_candidate.get("zone_id")
@@ -10767,8 +10768,15 @@ def _decide(dec, frames, price, spread, news, server_time, live,
     # Tidak ada setup VALID pada jalur 1 & 2 -> WAIT transparan dengan stage & alasan lengkap
     tf_m5_res = tf_res.get("m5") or {}
     tf_tech_confirmed = bool(tf_m5_res.get("smc_technical_confirmed"))
+    tf_valid_side = True
+    if tf_candidate:
+        bc_zt_chk = str(tf_candidate.get("zone_type") or ztype).upper()
+        tf_lo_chk = float(tf_candidate.get("price_low") or 0.0)
+        tf_hi_chk = float(tf_candidate.get("price_high") or 0.0)
+        if tf_lo_chk > 0 and tf_hi_chk >= tf_lo_chk:
+            tf_valid_side = (price >= tf_lo_chk) if bc_zt_chk == "DEMAND" else (price <= tf_hi_chk)
     keep_tf_focus = bool(
-        prior_tf_focus and not tf_blocked
+        prior_tf_focus and not tf_blocked and tf_valid_side
         and tf_candidate.get("zone_id") == prior_tf_focus.get("zone_id")
         and (
             prior_tf_focus.get("touch_status") in ("IN_ZONE", "TOUCHED_PREVIOUSLY")
@@ -10793,7 +10801,7 @@ def _decide(dec, frames, price, spread, news, server_time, live,
         wait_msg = tf_reasons[0] if tf_reasons else (scan.get("empty_reason") or f"Menunggu setup {direction} valid")
         tf_touch = (tf_m5_res.get("stages") or {}).get("zone_touch") or {}
         tf_monitorable = bool(
-            tf_candidate and not tf_blocked and not _is_far_zone_cand(tf_candidate) and (
+            tf_candidate and not tf_blocked and tf_valid_side and not _is_far_zone_cand(tf_candidate) and (
                 keep_tf_focus
                 or tf_tech_confirmed
                 or tf_touch.get("status") == "CONFIRMED"

@@ -442,7 +442,7 @@ def evaluate_portfolio_risk_and_daily_limits(
     max_daily_loss_pct = float(conf.get("MAX_DAILY_LOSS_PERCENT", 2.0))
     max_total_exp_pct = float(conf.get("MAX_TOTAL_EXPOSURE_PERCENT", 1.0))
     max_pos = int(conf.get("MAX_ACTIVE_POSITIONS", 1))
-    max_ord = int(conf.get("MAX_ACTIVE_PENDING_ORDERS", 0))
+    max_ord = int(conf.get("MAX_ACTIVE_PENDING_ORDERS", 3))
     max_trades = int(conf.get("MAX_TRADES_PER_DAY", 3))
 
     return {
@@ -555,7 +555,7 @@ def compute_effective_risk_budget(
             "reason_code": REASON_MAX_ACTIVE_PENDING_ORDERS,
             "reason_text": (
                 f"Pending order scanner aktif sudah mencapai batas ({portfolio_risk.get('scanner_orders_count', 0)} "
-                f"/ {conf.get('MAX_ACTIVE_PENDING_ORDERS', 1)})"
+                f"/ {conf.get('MAX_ACTIVE_PENDING_ORDERS', 3)})"
             ),
             "risk_budget_nominal": 0.0,
             "effective_risk_pct": 0.0,

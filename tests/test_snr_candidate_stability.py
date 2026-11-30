@@ -367,7 +367,7 @@ class SnrCandidateTests(unittest.TestCase):
             "execution_status": "APPROACHING",
             "reason_code": "AMD_COUNTER_PHASE",
         }
-        self.assertEqual(_format_auto_exec_target_tag(ev), "[SNR] H1 RES 3669.71-3678.34 (G:B/76.5)")
+        self.assertEqual(_format_auto_exec_target_tag(ev), "[SNR] H1 RESISTANCE 3669.71-3678.34 (G:B/76.5)")
 
         cycle = {
             "snapshot": {"bid": 3659.70, "ask": 3659.90, "price": 3659.80, "data_ok": True, "data_freshness": "FRESH", "market_status": "OPEN"},
@@ -401,7 +401,7 @@ class SnrCandidateTests(unittest.TestCase):
             "auto_execution": {"auto_trading": True, "trading_mode": "FULL_AUTO", "best_evaluation": ev},
         }
         dash = format_smart_monitor_dashboard(cycle)
-        self.assertIn("Target=[SNR] H1 RES 3669.71-3678.34 (G:B/76.5)", dash)
+        self.assertIn("Target=[SNR] H1 RESISTANCE 3669.71-3678.34 (G:B/76.5)", dash)
         self.assertIn("Counter H4", dash)
         self.assertNotIn("H4 Aligned", dash)
 

@@ -679,7 +679,7 @@ class MT5ExecutionEngine:
                         "execution_status": STATE_BLOCKED, "reason_code": REASON_DUPLICATE_SETUP,
                         "reason_text": "Pending order scanner untuk zona/harga yang sama sudah aktif di MT5", "setup_id": setup_id,
                     }
-            max_pend_cfg = int(conf.get("MAX_ACTIVE_PENDING_ORDERS", 0))
+            max_pend_cfg = int(conf.get("MAX_ACTIVE_PENDING_ORDERS", 3))
             if max_pend_cfg > 0 and len(scanner_ords) >= max_pend_cfg:
                 if sm is not None:
                     sm.update_setup_state(setup_id, STATE_BLOCKED, reason_code=REASON_MAX_ACTIVE_PENDING_ORDERS, reason_text="Jumlah pending order scanner sudah mencapai batas maksimum", zone_id=zone_id)

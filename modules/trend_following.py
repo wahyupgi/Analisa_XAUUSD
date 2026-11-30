@@ -1324,6 +1324,9 @@ def build_trend_following_candidates(
     atr_m5 = max(0.4, _safe_float(df_m5["ATR14"].iloc[-1] if df_m5 is not None and "ATR14" in df_m5.columns else 1.2, 1.2))
     cands: List[Dict[str, Any]] = []
 
+    def _on_valid_side(z_lo: float, z_hi: float) -> bool:
+        return (current_price >= z_lo) if direction == "BUY" else (current_price <= z_hi)
+
     # 1. TREND_PULLBACK Candidates:
     #    1a) Active SMC Zones (OB + FVG)
     for az in (scan or {}).get("active_zones") or []:
@@ -1333,6 +1336,7 @@ def build_trend_following_candidates(
             or not azd.get("is_valid", True)
             or str(azd.get("risk_tier") or "").upper() == "FAR_ZONE"
             or str(azd.get("zone_relevance") or "").upper() in ("FAR_REFERENCE", "INVALID")
+            or not _on_valid_side(float(azd["price_low"]), float(azd["price_high"]))
         ):
             continue
         _dedup_push_candidate(cands, {
@@ -1357,6 +1361,8 @@ def build_trend_following_candidates(
     for tf_fvg in ("H4", "H1", "M30"):
         for fv in _detect_fvgs(frames.get(tf_fvg), tf_fvg, min_atr_ratio=0.20):
             if fv["direction"] != direction:
+                continue
+            if not _on_valid_side(float(fv["low"]), float(fv["high"])):
                 continue
             dist_f = 0.0 if fv["low"] <= current_price <= fv["high"] else min(abs(current_price - fv["low"]), abs(current_price - fv["high"]))
             if dist_f <= max(18.0, 4.0 * atr_h1):
@@ -1383,11 +1389,11 @@ def build_trend_following_candidates(
     snr_list = (snr_context or {}).get("supports" if direction == "BUY" else "resistances") or [] if snr_usable else []
     for sz in snr_list[:3]:
         s_lo, s_hi = float(sz.get("low", 0.0)), float(sz.get("high", 0.0))
-        if s_lo <= 0 or s_hi < s_lo:
+        if s_lo <= 0 or s_hi < s_lo or not _on_valid_side(s_lo, s_hi):
             continue
         dist_s = 0.0 if s_lo <= current_price <= s_hi else min(abs(current_price - s_lo), abs(current_price - s_hi))
         if dist_s <= max(15.0, 3.5 * atr_h1):
-            inv = round(s_lo - max(0.8, 0.45 * atr_m30), 2) if direction == "BUY" else round(s_hi + max(0.8, 0.45 * atr_m30), 2)
+            inv = round(s_lo, 2) if direction == "BUY" else round(s_hi, 2)
             _dedup_push_candidate(cands, {
                 "zone_id": f"TF_PB_{sz['zone_id']}" if sz.get("zone_id") else f"TF_PB_SNR_{direction}_{s_lo:.2f}_{s_hi:.2f}",
                 "source_zone_id": sz.get("zone_id"),
@@ -1456,8 +1462,8 @@ def build_trend_following_candidates(
         bz = snr_context.get("retest_zone") or snr_context.get("breakout_zone")
         if bz and bo_code == "VALID_BREAKOUT" and bo_dir == direction and rt_code not in ("FAILED_RETEST",):
             b_lo, b_hi = float(bz.get("low", 0.0)), float(bz.get("high", 0.0))
-            if 0 < b_lo <= b_hi:
-                inv = round(b_lo - max(1.0, 0.6 * atr_m5), 2) if direction == "BUY" else round(b_hi + max(1.0, 0.6 * atr_m5), 2)
+            if 0 < b_lo <= b_hi and _on_valid_side(b_lo, b_hi):
+                inv = round(b_lo, 2) if direction == "BUY" else round(b_hi, 2)
                 _dedup_push_candidate(cands, {
                     "zone_id": f"TF_BR_{bz.get('zone_id') or f'{direction}_{b_lo:.2f}_{b_hi:.2f}'}",
                     "setup_type": "BREAKOUT_RETEST",
@@ -1489,18 +1495,20 @@ def build_trend_following_candidates(
             body_past = (c_br - lvl) if direction == "BUY" else (lvl - c_br)
             if body_past < TF_BREAKOUT_MIN_BODY_ATR * atr_br:
                 continue
-            # Cek apakah candle setelah breakout bertahan di sisi breakout & mendekati retest level
-            post_closes = df_br["Close"].iloc[k_ev + 1 :]
-            if len(post_closes) > 0:
-                if direction == "BUY" and (post_closes < lvl - 0.5 * atr_br).any():
-                    continue  # failed retest / false breakout!
-                if direction == "SELL" and (post_closes > lvl + 0.5 * atr_br).any():
-                    continue
             tol_lvl = min(1.2, max(0.5, 0.45 * atr_br))
             z_lo, z_hi = round(lvl - tol_lvl, 2), round(lvl + tol_lvl, 2)
+            # Cek apakah candle setelah breakout bertahan di sisi distal zona & harga live di sisi valid
+            post_closes = df_br["Close"].iloc[k_ev + 1 :]
+            if len(post_closes) > 0:
+                if direction == "BUY" and (post_closes < z_lo).any():
+                    continue  # failed retest / closed breakdown!
+                if direction == "SELL" and (post_closes > z_hi).any():
+                    continue
+            if not _on_valid_side(z_lo, z_hi):
+                continue
             dist_lvl = 0.0 if z_lo <= current_price <= z_hi else min(abs(current_price - z_lo), abs(current_price - z_hi))
             if dist_lvl <= max(4.5, 1.8 * atr_br):
-                inv = round(z_lo - max(1.0, 0.6 * atr_m30), 2) if direction == "BUY" else round(z_hi + max(1.0, 0.6 * atr_m30), 2)
+                inv = round(z_lo, 2) if direction == "BUY" else round(z_hi, 2)
                 _dedup_push_candidate(cands, {
                     "zone_id": f"TF_BR_{tf_br}_{direction}_{df_br.index[k_ev]}",
                     "setup_type": "BREAKOUT_RETEST",
@@ -2027,11 +2035,11 @@ def validate_m5_entry_confirmation(
         W.append("Harga live menyimpang jauh dari candle close M5")
         return res
 
-    # Anti-invalidasi: harga tidak boleh melewati invalidasi
-    if (direction == "BUY" and price < inval) or (direction == "SELL" and price > inval):
-        stages["zone_validation"] = {"status": "INVALID", "msg": f"Harga menembus invalidation {inval:.2f}"}
+    # Anti-invalidasi: harga tidak boleh melewati invalidasi atau batas distal zona
+    if (direction == "BUY" and (price < inval or price < lo)) or (direction == "SELL" and (price > inval or price > hi)):
+        stages["zone_validation"] = {"status": "INVALID", "msg": f"Harga menembus invalidation/distal ({min(inval, lo) if direction == 'BUY' else max(inval, hi):.2f})"}
         res["status"] = "INVALID"
-        W.append(f"Harga {price:.2f} menembus invalidation {inval:.2f}")
+        W.append(f"Harga {price:.2f} menembus batas invalidasi/distal zona")
         return res
 
     # Anti-extreme counter impulse pada candle terakhir M5
@@ -2077,7 +2085,7 @@ def validate_m5_entry_confirmation(
         m5_time = to_wib_datetime(df_m5.index[x], source_tz=str((getattr(df_m5, "attrs", {}) or {}).get("time_tz", "WIB")))
         if formation_close is not None and (m5_time is None or pd.Timestamp(m5_time) < formation_close):
             continue
-        if L[x] <= hi and H[x] >= lo:
+        if L[x] <= hi and H[x] >= lo and ((C[x] >= lo) if direction == "BUY" else (C[x] <= hi)):
             touched = True
             touch_indices.append(x)
     if not touched and (lo <= price <= hi):
@@ -2415,6 +2423,7 @@ def evaluate_trend_following_setup(
     explicit_h1_conflict: bool = False,
     explicit_m30_conflict: bool = False,
     preferred_zone_id: Optional[str] = None,
+    tracker: Any = None,
 ) -> Dict[str, Any]:
     """
     Orkestrator utama Multi-Timeframe Trend Following + SMC Confirmation.
@@ -2577,6 +2586,35 @@ def evaluate_trend_following_setup(
             "reasons": [stale_rsn],
         }
     cands = build_trend_following_candidates(frames, h4_info, h1_info, m30_info, current_price, scan=scan, snr_context=snr_ctx)
+    eff_tracker = tracker
+    if eff_tracker is None:
+        try:
+            import modules.zone_scanner as _zs_mod
+            eff_tracker = getattr(_zs_mod, "_ZONE_TRACKER", None)
+        except Exception:
+            eff_tracker = None
+
+    def _is_cand_persisted_invalid(cand_obj: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(cand_obj, dict):
+            return True
+        zid_c = str(cand_obj.get("zone_id") or "").strip()
+        src_c = "SNR" if zid_c.upper().startswith(("SNR_", "TF_PB_SNR_", "TF_BR_SNR_")) else "SMC"
+        try:
+            from modules.utils import is_zone_sl_breached_or_invalidated
+            if is_zone_sl_breached_or_invalidated(cand_obj, default_source=src_c):
+                return True
+        except Exception:
+            pass
+        if eff_tracker is not None and hasattr(eff_tracker, "is_zone_invalidated"):
+            try:
+                inv_flag, _ = eff_tracker.is_zone_invalidated(cand_obj)
+                if inv_flag:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    cands = [c for c in cands if not _is_cand_persisted_invalid(c)]
     if preferred_zone_id:
         cands.sort(key=lambda candidate: candidate.get("zone_id") != preferred_zone_id)
     if not cands:
@@ -2598,8 +2636,12 @@ def evaluate_trend_following_setup(
 
     first_eval: Optional[Dict[str, Any]] = None
     first_cand: Optional[Dict[str, Any]] = None
+    valid_pool: List[Dict[str, Any]] = []
     for cand in cands:
         ev = validate_m5_entry_confirmation(cand, frames, current_price, spread=spread, news_blackout=news_blackout, snr_context=snr_ctx)
+        if str(ev.get("status") or "").upper() == "INVALID":
+            continue
+        valid_pool.append(cand)
         if first_eval is None or (ev.get("smc_technical_confirmed") and not first_eval.get("smc_technical_confirmed") and not ev.get("is_missed")):
             first_eval, first_cand = ev, cand
         if ev["status"] == "VALID":
@@ -2613,14 +2655,14 @@ def evaluate_trend_following_setup(
                 "m30": m30_info,
                 "m5": ev,
                 "snr": snr_ctx,
-                "candidates": cands,
+                "candidates": valid_pool,
                 "best_candidate": cand,
                 "plan": ev["plan"],
                 "reasons": ev["reasons"],
             }
 
     rev_cand_fb = build_strict_reversal_candidate(frames, h4_info, current_price)
-    if rev_cand_fb:
+    if rev_cand_fb and not _is_cand_persisted_invalid(rev_cand_fb):
         rev_eval_fb = validate_m5_entry_confirmation(rev_cand_fb, frames, current_price, spread=spread, news_blackout=news_blackout, snr_context=snr_ctx)
         if rev_eval_fb["status"] == "VALID":
             return {
@@ -2633,13 +2675,32 @@ def evaluate_trend_following_setup(
                 "m30": {"status": "CONFIRMED", "condition": "REVERSAL", "ok": True, "msg": rev_cand_fb["label"]},
                 "m5": rev_eval_fb,
                 "snr": snr_ctx,
-                "candidates": cands + [rev_cand_fb],
+                "candidates": valid_pool + [rev_cand_fb],
                 "best_candidate": rev_cand_fb,
                 "plan": rev_eval_fb["plan"],
                 "reasons": rev_eval_fb["reasons"],
             }
-        if rev_eval_fb.get("smc_technical_confirmed") and (first_eval is None or not first_eval.get("smc_technical_confirmed")):
-            first_eval, first_cand = rev_eval_fb, rev_cand_fb
+        if str(rev_eval_fb.get("status") or "").upper() != "INVALID":
+            valid_pool.append(rev_cand_fb)
+            if rev_eval_fb.get("smc_technical_confirmed") and (first_eval is None or not first_eval.get("smc_technical_confirmed")):
+                first_eval, first_cand = rev_eval_fb, rev_cand_fb
+
+    if first_cand is None:
+        return {
+            "status": "WAIT",
+            "signal_status": SIGNAL_STATUS_WAITING_PULLBACK,
+            "direction": "BUY" if h4_info["bias"] == "BULLISH" else "SELL",
+            "setup_type": "NONE",
+            "h4": h4_info,
+            "h1": h1_info,
+            "m30": m30_info,
+            "m5": {},
+            "snr": snr_ctx,
+            "candidates": [],
+            "best_candidate": None,
+            "plan": None,
+            "reasons": ["Belum terbentuk area pullback/continuation/breakout-retest yang valid"],
+        }
 
     zt_st = ((first_eval or {}).get("stages") or {}).get("zone_touch", {}).get("status", "WAIT")
     if (first_eval or {}).get("is_missed"):
@@ -2658,7 +2719,7 @@ def evaluate_trend_following_setup(
         "m30": m30_info,
         "m5": first_eval or {},
         "snr": snr_ctx,
-        "candidates": cands,
+        "candidates": valid_pool,
         "best_candidate": first_cand,
         "plan": None,
         "reasons": (first_eval or {}).get("reasons") or ["Menunggu konfirmasi M5"],

@@ -161,7 +161,8 @@ def evaluate_zone_touch_and_range(
         waiting_pullback = True
 
     approach_tol = max(5.0, 1.5 * atr5)
-    is_approaching = (not touched) and (exec_dist <= approach_tol)
+    on_valid_side = (exec_price >= lo) if demand else (exec_price <= hi)
+    is_approaching = (not touched) and on_valid_side and (exec_dist <= approach_tol)
 
     first_touch_k = touch_indices[0] if touch_indices else (len(df_m5_closed) - 1 if (df_m5_closed is not None and live_inside) else -1)
     last_touch_k = touch_indices[-1] if touch_indices else first_touch_k
@@ -1204,7 +1205,11 @@ def evaluate_entry_paths_for_zone(
         opposing_zones=opposing_zones, snr_context=snr_context, existing_plan=existing_plan, cfg=conf,
     )
     levels_prov["entry_price"] = limit_px
-    is_far_z = "far" in str(getattr(zone, "zone_relevance", "")).lower()
+    max_pend_dist_f = float(conf.get("PENDING_MAX_DISTANCE_USD", 40.0) or 0.0)
+    is_far_z = (
+        "far" in str(getattr(zone, "zone_relevance", "")).lower()
+        or (max_pend_dist_f > 0.0 and float(touch.get("exec_distance") or 0.0) > max_pend_dist_f)
+    )
     return {
         "entry_mode": "ADAPTIVE_ENTRY" if adaptive_en else "CONFIRMED_ENTRY",
         "order_kind": "MARKET",
@@ -1214,15 +1219,21 @@ def evaluate_entry_paths_for_zone(
         "triggers": triggers,
         "trigger_passed": False,
         "reason_code": (
-            amd_hold["reason_code"] if amd_hold
-            else (REASON_ZONE_TOO_FAR if is_far_z else REASON_WAIT_ZONE_TOUCH)
+            REASON_ZONE_TOO_FAR if is_far_z
+            else (amd_hold["reason_code"] if amd_hold else REASON_WAIT_ZONE_TOUCH)
         ),
-        "amd_guard": amd_hold,
-        "reason_text": amd_hold["reason"] if amd_hold else (
-            f"Zona Grade {zone.grade or 'A'} ({zone.score:.1f}) tanpa Order Limit — menunggu harga menjemput zona "
-            f"{zone.price_low:.2f}-{zone.price_high:.2f} + konfirmasi M5"
-            if (wait_confirm_only and not is_far_z)
-            else f"Menunggu harga menyentuh zona {zone.price_low:.2f}-{zone.price_high:.2f}"
+        "amd_guard": None if is_far_z else amd_hold,
+        "reason_text": (
+            f"Zona {zone.price_low:.2f}-{zone.price_high:.2f} terlalu jauh ({float(touch.get('exec_distance') or 0.0):.2f} USD)"
+            if is_far_z
+            else (
+                amd_hold["reason"] if amd_hold else (
+                    f"Zona Grade {zone.grade or 'A'} ({zone.score:.1f}) tanpa Order Limit — menunggu harga menjemput zona "
+                    f"{zone.price_low:.2f}-{zone.price_high:.2f} + konfirmasi M5"
+                    if wait_confirm_only
+                    else f"Menunggu harga menyentuh zona {zone.price_low:.2f}-{zone.price_high:.2f}"
+                )
+            )
         ),
         "levels": levels_prov,
     }

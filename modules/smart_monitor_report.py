@@ -631,6 +631,13 @@ def _smart_monitor_context(cycle_result):
         from modules.utils import is_zone_sl_breached_or_invalidated
         if is_zone_sl_breached_or_invalidated(candidate, default_source="SNR" if _is_snr_zone_obj(candidate) else "SMC"):
             return False
+        try:
+            import modules.zone_scanner as _zs_sm
+            _trk_sm = getattr(_zs_sm, "_ZONE_TRACKER", None)
+            if _trk_sm is not None and _trk_sm.is_zone_invalidated(candidate)[0]:
+                return False
+        except Exception:
+            pass
         status = str(candidate.get("lifecycle_status") or candidate.get("status") or "ACTIVE").upper()
         freshness_status = str(candidate.get("freshness") or candidate.get("freshness_status") or "FRESH").upper()
         rel_status = str(candidate.get("zone_relevance") or "").upper()
@@ -2765,7 +2772,7 @@ def _format_auto_exec_target_tag(ae_ev):
     tf = str(z.get("timeframe") or tp.get("zone_timeframe") or "").strip().upper()
     zt_raw = str(z.get("zone_type") or "").strip().upper()
     if is_snr:
-        zt_lbl = "SUP" if zt_raw in ("DEMAND", "SUPPORT") else ("RES" if zt_raw in ("SUPPLY", "RESISTANCE") else zt_raw)
+        zt_lbl = "SUPPORT" if zt_raw in ("DEMAND", "SUPPORT") else ("RESISTANCE" if zt_raw in ("SUPPLY", "RESISTANCE") else zt_raw)
     else:
         zt_lbl = zt_raw or ("DEMAND" if str(tp.get("direction") or "").upper() == "BUY" else "SUPPLY")
     grd = str(z.get("grade") or tp.get("zone_grade") or "-").strip()

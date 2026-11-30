@@ -459,6 +459,42 @@ def select_candidate_zones(
         if isinstance(rz, dict) and str(rz.get("zone_id") or "").strip()
     }
 
+    def _is_smc_cand_invalid(zd_chk: Dict[str, Any], zid_chk: str) -> bool:
+        if zid_chk in rejected_by_id:
+            return True
+        if (
+            zd_chk.get("is_valid") is False
+            or zd_chk.get("is_broken") is True
+            or zd_chk.get("is_invalidated") is True
+            or zd_chk.get("is_expired") is True
+        ):
+            return True
+        if str(zd_chk.get("status") or "").upper() in ("INVALIDATED", "BROKEN", "EXPIRED", "MITIGATED", "REJECTED"):
+            return True
+        if str(zd_chk.get("lifecycle_status") or "").upper() in ("INVALIDATED", "BROKEN", "EXPIRED", "MITIGATED", "REJECTED"):
+            return True
+        if str(zd_chk.get("freshness") or "").upper() in ("INVALIDATED", "BROKEN", "EXPIRED", "MITIGATED"):
+            return True
+        if str(zd_chk.get("invalidation_type") or "").upper() in ("SETUP_INVALID_SL_BREACHED", "ZONE_STRUCTURALLY_INVALID"):
+            return True
+        if str(zd_chk.get("grade") or "").upper() == "REJECTED":
+            return True
+        try:
+            from modules.utils import is_zone_sl_breached_or_invalidated
+            src_def = "SNR" if str(zd_chk.get("source") or "").upper() == "SNR" else "SMC"
+            if is_zone_sl_breached_or_invalidated(zd_chk, default_source=src_def):
+                return True
+        except Exception:
+            pass
+        try:
+            import modules.zone_scanner as _zs_tv
+            _trk_tv = getattr(_zs_tv, "_ZONE_TRACKER", None)
+            if _trk_tv is not None and _trk_tv.is_zone_invalidated(zd_chk)[0]:
+                return True
+        except Exception:
+            pass
+        return False
+
     def _add(z_item: Any):
         if z_item is None:
             return
@@ -468,9 +504,9 @@ def select_candidate_zones(
         zid = str(zd.get("zone_id") or "").strip()
         if not zid or zid in seen or str(zd.get("timeframe") or "").upper() == "ACTIVE_SIGNAL":
             return
-        if zid in rejected_by_id:
-            zd = dict(rejected_by_id[zid])
         seen.add(zid)
+        if _is_smc_cand_invalid(zd, zid):
+            return
         ordered.append(zd)
 
     _add(dec.get("zone"))
@@ -687,7 +723,7 @@ def validate_trade_candidate(
     from modules.config import compute_zone_limit_entry_price
     planned_entry = float(
         touch["exec_price"]
-        if is_market_order
+        if (is_market_order and touch.get("touched"))
         else (
             levels.get("entry_price")
             or compute_zone_limit_entry_price(

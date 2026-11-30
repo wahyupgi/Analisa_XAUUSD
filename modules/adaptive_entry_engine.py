@@ -147,6 +147,9 @@ def evaluate_zone_touch_and_range(
         float(conf.get("EXECUTION_CHASE_MAX_ATR_M5", 0.35)) * atr5,
     )
 
+    first_touch_k = touch_indices[0] if touch_indices else (len(df_m5_closed) - 1 if (df_m5_closed is not None and live_inside) else -1)
+    last_touch_k = touch_indices[-1] if touch_indices else first_touch_k
+
     left_entry_range = False
     waiting_pullback = False
     if touched and not live_inside:
@@ -157,15 +160,26 @@ def evaluate_zone_touch_and_range(
         elif not moved_profit_side and exec_dist > max_chase_pts:
             # Berada jauh di sisi belakang zona -> jangan entry
             left_entry_range = True
+        elif (
+            not chase_allowed
+            and df_m5_closed is not None
+            and 0 <= last_touch_k < len(df_m5_closed) - 1
+        ):
+            # Jika pasca-sentuhan candle M5 sudah sempat lari > max_chase_pts ke sisi profit,
+            # jangan kejar entry market di luar zona saat harga baru memantul kembali di luar tepi zona.
+            post_away = (
+                float(np.max(df_m5_closed["High"].values[last_touch_k + 1:])) - hi
+                if demand
+                else lo - float(np.min(df_m5_closed["Low"].values[last_touch_k + 1:]))
+            )
+            if post_away > max_chase_pts:
+                left_entry_range = True
     elif not touched:
         waiting_pullback = True
 
     approach_tol = max(5.0, 1.5 * atr5)
     on_valid_side = (exec_price >= lo) if demand else (exec_price <= hi)
     is_approaching = (not touched) and on_valid_side and (exec_dist <= approach_tol)
-
-    first_touch_k = touch_indices[0] if touch_indices else (len(df_m5_closed) - 1 if (df_m5_closed is not None and live_inside) else -1)
-    last_touch_k = touch_indices[-1] if touch_indices else first_touch_k
 
     return {
         "zone_id": zone.zone_id,
@@ -450,9 +464,11 @@ def evaluate_m5_triggers(
     valid_displacement = False
     min_disp_atr = float(conf.get("ADAPTIVE_DISPLACEMENT_MIN_BODY_ATR", 0.60))
     min_disp_ratio = float(conf.get("ADAPTIVE_DISPLACEMENT_MIN_BODY_RATIO", 0.55))
+    disp_tol = max(1.0, 0.5 * atr5)
+    live_exec_px = float(touch_info.get("exec_price") or 0.0)
 
     for k in range(n5 - 1, max(0, min_valid_k) - 1, -1):
-        if _opposing_break_after(k) or not _candle_near_zone(k, extra_tol=0.5 * atr5):
+        if _opposing_break_after(k) or not (L[k] <= hi + disp_tol and H[k] >= lo - disp_tol):
             continue
         ak = float(atr_arr[k]) if math.isfinite(float(atr_arr[k])) and float(atr_arr[k]) > 0 else atr5
         rng = float(H[k] - L[k])
@@ -462,11 +478,13 @@ def evaluate_m5_triggers(
             body = float(C[k] - O[k])
             prev_high = float(H[k - 1]) if k > 0 else float(O[k])
             held_after = (k == n5 - 1) or bool(np.min(C[k + 1:n5]) >= float(O[k]))
+            held_live = (live_exec_px <= 0.0) or (live_exec_px >= float(O[k]))
             if (
                 (body / ak) >= min_disp_atr
                 and (body / rng) >= min_disp_ratio
                 and float(C[k]) > prev_high
                 and held_after
+                and held_live
             ):
                 valid_displacement = True
                 details["DISPLACEMENT"] = {
@@ -481,11 +499,13 @@ def evaluate_m5_triggers(
             body = float(O[k] - C[k])
             prev_low = float(L[k - 1]) if k > 0 else float(O[k])
             held_after = (k == n5 - 1) or bool(np.max(C[k + 1:n5]) <= float(O[k]))
+            held_live = (live_exec_px <= 0.0) or (live_exec_px <= float(O[k]))
             if (
                 (body / ak) >= min_disp_atr
                 and (body / rng) >= min_disp_ratio
                 and float(C[k]) < prev_low
                 and held_after
+                and held_live
             ):
                 valid_displacement = True
                 details["DISPLACEMENT"] = {

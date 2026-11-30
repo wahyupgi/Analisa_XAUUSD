@@ -377,23 +377,12 @@ class AutoExecutionMonitor:
                     del _seen[_zid]
             for _zid in _present:
                 _seen.setdefault(_zid, _now_m)
-            _snr_dec_d = (eff_snr or {}).get("decision") if isinstance(eff_snr, dict) else {}
             _locked_snr_Ids = set()
-            _tz_id = str(((_snr_dec_d or {}).get("target_zone") or {}).get("zone_id") or "")
-            if _tz_id:
-                _locked_snr_Ids.add(_tz_id)
-            try:
-                from modules.config import read_shared_zone_state
-                _ztrk = read_shared_zone_state()
-                for _fk in ("SNR", "UNIFIED"):
-                    _fz = (((_ztrk or {}).get("decision_tracker") or {}).get("focus") or {}).get(_fk) or ((_ztrk or {}).get("focus") or {}).get(_fk)
-                    if isinstance(_fz, dict) and _fz.get("zone_id"):
-                        _locked_snr_Ids.add(str(_fz["zone_id"]))
-                _sf = (_ztrk or {}).get("snr_focus_state")
-                if isinstance(_sf, dict) and _sf.get("zone_id"):
-                    _locked_snr_Ids.add(str(_sf["zone_id"]))
-            except Exception:
-                pass
+            for _srec in (self.state_mgr.state.get("setups") or {}).values():
+                if isinstance(_srec, dict) and _srec.get("state") in (STATE_ORDER_PLACED, STATE_POSITION_ACTIVE):
+                    _szid = str(_srec.get("zone_id") or "").strip()
+                    if _szid:
+                        _locked_snr_Ids.add(_szid)
             candidates = [
                 c for c in candidates
                 if str(c.get("source") or "").upper() != "SNR"

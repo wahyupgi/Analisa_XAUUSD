@@ -22,9 +22,25 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from modules.adaptive_entry_engine import evaluate_entry_paths_for_zone
+from modules.adaptive_entry_engine import (
+    evaluate_entry_paths_for_zone,
+    evaluate_m5_triggers,
+    evaluate_zone_touch_and_range,
+)
 from modules.config import SL_JARAK_MAKS, _apply_loose_overrides, _build_auto_trading_config, get_auto_trading_config
-from modules.execution_state import ExecutionStateManager, REASON_MAX_ACTIVE_PENDING_ORDERS, REASON_ZONE_TOO_FAR
+from modules.execution_journal import ExecutionJournal
+from modules.execution_monitor import AutoExecutionMonitor
+from modules.execution_state import (
+    ExecutionStateManager,
+    REASON_HTF_CONFLICT,
+    REASON_MAX_ACTIVE_PENDING_ORDERS,
+    REASON_PRICE_LEFT_ENTRY_RANGE,
+    REASON_ZONE_TOO_FAR,
+    STATE_BLOCKED,
+    STATE_EXPIRED,
+    STATE_ORDER_PLACED,
+    make_setup_id,
+)
 from modules.risk_manager import compute_effective_risk_budget, evaluate_portfolio_risk_and_daily_limits
 from modules.smart_monitor_report import _format_auto_exec_target_tag, format_smart_monitor_dashboard_with_meta
 from modules.trade_validator import select_candidate_zones, validate_trade_candidate
@@ -474,6 +490,230 @@ class TestDemandZoneIntegrity(unittest.TestCase):
         }
         tag = _format_auto_exec_target_tag(ev_sup)
         self.assertEqual(tag, "[SNR] H1 SUPPORT 3615.98-3625.52 (G:A/82.2)")
+
+    def test_10_flickering_snr_zone_blocked_until_min_stable_seconds_elapsed(self):
+        # Brand-new SNR zone in snr_result["decision"]["target_zone"] must NOT bypass SNR_ZONE_MIN_STABLE_SECONDS=120
+        bars = [(3655.0, 3656.0, 3654.0, 3655.0)] * 26 + [
+            (3654.0, 3654.5, 3651.5, 3652.0),  # touches SNR 3646.19-3653.19
+            (3652.0, 3654.2, 3651.8, 3654.0),  # displacement close inside/edge
+        ]
+        df5 = _build_m5_df_custom(bars, atr_val=1.5)
+        snr_z = {
+            "zone_id": "SNR_M30_SUP_NEW_FLICKER",
+            "zone_type": "SUPPORT",
+            "timeframe": "M30",
+            "low": 3646.19,
+            "high": 3653.19,
+            "score": 78.0,
+            "grade": "A",
+            "lifecycle_status": "ACTIVE",
+            "confirmed_time": "2026-11-30 06:30:00",
+            "touch_count": 0,
+        }
+        snr_res = {
+            "scan_result": {"symbol": "XAUUSDc", "supports": [snr_z]},
+            "decision": {"target_zone": snr_z},
+        }
+        z_dummy = _make_supply_zone(score=0.0, is_valid=False, freshness="INVALIDATED")
+        snap, scan, dec = _make_snapshot_and_scan(
+            z_dummy, df5, bid=3653.0, ask=3653.1, h4_bias="BULLISH", h1_bias="BULLISH", m30_status="CONFIRMED"
+        )
+        scan["active_zones"] = []
+        scan["radar_zones"] = []
+        dec["zone"] = None
+        dec["primary_zone"] = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mt5_m = MockMT5(balance=30_000_000.0, equity=30_000_000.0, bid=3653.0, ask=3653.1)
+            sm = ExecutionStateManager(state_file=os.path.join(tmp, "st.json"), auto_load=False)
+            sm.authorize_account(login=mt5_m.login, server=mt5_m.server, currency="IDC", account_mode="REAL", real_confirmed=True)
+            sm.set_trading_mode("FULL_AUTO", auto_trading=True)
+            jrn = ExecutionJournal(journal_path=os.path.join(tmp, "jrn.csv"))
+            cfg = dict(get_auto_trading_config(), SNR_ZONE_MIN_STABLE_SECONDS=120.0)
+            mon = AutoExecutionMonitor(mt5_api=mt5_m, state_mgr=sm, journal=jrn, symbol="XAUUSDc", cfg=cfg, connect_fn=lambda: True)
+
+            news_ok = {"blackout": False, "status": "READY", "age_seconds": 5.0}
+            fake_mono = [1000.0]
+            with mock.patch("modules.execution_monitor.time.monotonic", side_effect=lambda: fake_mono[0]):
+                cyc1 = mon.run_once(snapshot=snap, scan_result=scan, decision=dec, snr_result=snr_res, news_override=news_ok)
+                self.assertEqual(len(mt5_m.positions), 0)
+                self.assertIsNone(cyc1["best_evaluation"])
+
+                # Still < 120s (10s elapsed) -> still suppressed
+                fake_mono[0] = 1010.0
+                cyc2 = mon.run_once(snapshot=snap, scan_result=scan, decision=dec, snr_result=snr_res, news_override=news_ok)
+                self.assertEqual(len(mt5_m.positions), 0)
+                self.assertIsNone(cyc2["best_evaluation"])
+
+                # After >= 120s continuous presence -> evaluated!
+                fake_mono[0] = 1125.0
+                cyc3 = mon.run_once(snapshot=snap, scan_result=scan, decision=dec, snr_result=snr_res, news_override=news_ok)
+                self.assertIsNotNone(cyc3["best_evaluation"])
+                self.assertEqual(cyc3["best_evaluation"]["zone_id"], "SNR_M30_SUP_NEW_FLICKER")
+
+            # Existing active broker setup for an SNR zone remains locked/managed even on first monotonic call
+            sm.update_setup_state(
+                make_setup_id("SNR_M30_SUP_ACTIVE_LOCKED", "BUY", symbol="XAUUSDc"),
+                state=STATE_ORDER_PLACED,
+                reason_code="OK",
+                reason_text="active",
+                zone_id="SNR_M30_SUP_ACTIVE_LOCKED",
+            )
+            snr_locked = dict(snr_z, zone_id="SNR_M30_SUP_ACTIVE_LOCKED")
+            snr_res_l = {"scan_result": {"symbol": "XAUUSDc", "supports": [snr_locked]}, "decision": {"target_zone": snr_locked}}
+            with mock.patch("modules.execution_monitor.time.monotonic", return_value=2000.0):
+                cyc_l = mon.run_once(snapshot=snap, scan_result=scan, decision=dec, snr_result=snr_res_l, news_override=news_ok)
+            self.assertIsNotNone(cyc_l["best_evaluation"])
+            self.assertEqual(cyc_l["best_evaluation"]["zone_id"], "SNR_M30_SUP_ACTIVE_LOCKED")
+
+    def test_11_departed_touch_sets_left_entry_range_when_price_ran_away_then_pulled_back_outside(self):
+        # DEMAND 3646.19-3653.19: touched at bar -3, ran away to 3657.5 (> 1.5 USD above 3653.19),
+        # then pulled back to 3654.40 (just outside zone_high, live_inside=False)
+        bars = [(3656.0, 3657.0, 3655.0, 3656.0)] * 25 + [
+            (3654.0, 3654.5, 3652.0, 3653.5),  # touch bar (last_touch_k = -3)
+            (3653.5, 3657.5, 3653.4, 3656.8),  # ran away +4.31 USD above hi=3653.19
+            (3656.8, 3657.0, 3654.2, 3654.5),  # pulled back outside zone
+        ]
+        df5 = _build_m5_df_custom(bars, atr_val=1.5)
+        z = Zone(
+            zone_id="SNR_M30_SUP_DEPARTED",
+            symbol="XAUUSDc",
+            timeframe="M30",
+            zone_type="DEMAND",
+            price_low=3646.19,
+            price_high=3653.19,
+            midpoint=3649.69,
+            score=75.0,
+            grade="A",
+            origin_bos={"tipe": "SNR_STRUCTURE", "arah": "bull", "origin_valid": True},
+            fvg_confirmation=None,
+            displacement_strength=1.5,
+            freshness="FRESH",
+            touch_count=0,
+            liquidity_sweep_status="NONE",
+            invalidation_price=3646.19,
+            is_valid=True,
+            rejection_reason="",
+        )
+        conf = dict(get_auto_trading_config(), CHASE_PRICE=False, EXECUTION_CHASE_MAX_POINTS=1.5, EXECUTION_CHASE_MAX_ATR_M5=0.35)
+        touch_out = evaluate_zone_touch_and_range(z, df_m5_closed=df5, current_price=3654.40, bid=3654.30, ask=3654.50, cfg=conf)
+        self.assertTrue(touch_out["touched"])
+        self.assertFalse(touch_out["live_inside"])
+        self.assertTrue(touch_out["left_entry_range"])
+        self.assertFalse(touch_out["in_execution_range"])
+
+        # When price genuinely re-enters inside the zone (3652.80), entry range is valid again
+        touch_in = evaluate_zone_touch_and_range(z, df_m5_closed=df5, current_price=3652.80, bid=3652.70, ask=3652.90, cfg=conf)
+        self.assertTrue(touch_in["live_inside"])
+        self.assertFalse(touch_in["left_entry_range"])
+        self.assertTrue(touch_in["in_execution_range"])
+
+    def test_12_displacement_rejects_far_candle_and_live_price_below_open(self):
+        z = Zone(
+            zone_id="SNR_M30_SUP_DISP",
+            symbol="XAUUSDc",
+            timeframe="M30",
+            zone_type="DEMAND",
+            price_low=3646.19,
+            price_high=3653.19,
+            midpoint=3649.69,
+            score=75.0,
+            grade="A",
+            origin_bos={"tipe": "SNR_STRUCTURE", "arah": "bull", "origin_valid": True},
+            fvg_confirmation=None,
+            displacement_strength=1.5,
+            freshness="FRESH",
+            touch_count=0,
+            liquidity_sweep_status="NONE",
+            invalidation_price=3646.19,
+            is_valid=True,
+            rejection_reason="",
+        )
+        # 12a) Touch happens, then a bullish displacement candle forms completely above hi + disp_tol
+        # (atr5=2.0 -> disp_tol = max(1.0, 0.5*2.0) = 1.0 -> hi + disp_tol = 3654.19; candle low 3655.0 > 3654.19)
+        bars_far = [(3655.0, 3656.0, 3654.5, 3655.2)] * 26 + [
+            (3653.5, 3654.0, 3652.0, 3653.8),  # touch inside zone
+            (3655.1, 3657.8, 3655.0, 3657.6),  # displacement far outside zone (Low 3655.0 > 3654.19)
+        ]
+        df_far = _build_m5_df_custom(bars_far, atr_val=2.0)
+        touch_far = {"touched": True, "first_touch_k": 26, "exec_price": 3657.7}
+        trig_far = evaluate_m5_triggers(z, df_m5_closed=df_far, touch_info=touch_far, cfg=get_auto_trading_config())
+        self.assertFalse(trig_far["valid_displacement"])
+
+        # 12b) Bullish displacement candle touches zone (O=3652.0, C=3656.5 > prev_high=3656.0),
+        # but live price drops below O[k] (3651.5 < 3652.0)
+        bars_fall = [(3655.0, 3656.0, 3654.5, 3655.2)] * 26 + [
+            (3652.0, 3657.0, 3651.9, 3656.5),  # strong bull displacement touching zone & breaking prev_high
+        ]
+        df_fall = _build_m5_df_custom(bars_fall, atr_val=2.0)
+        trig_fall = evaluate_m5_triggers(z, df_m5_closed=df_fall, touch_info={"touched": True, "first_touch_k": 26, "exec_price": 3651.5}, cfg=get_auto_trading_config())
+        self.assertFalse(trig_fall["valid_displacement"])
+
+        # Same bar with live price holding above O[k] (3656.6 >= 3652.0) -> valid displacement
+        trig_hold = evaluate_m5_triggers(z, df_m5_closed=df_fall, touch_info={"touched": True, "first_touch_k": 26, "exec_price": 3656.6}, cfg=get_auto_trading_config())
+        self.assertTrue(trig_hold["valid_displacement"])
+
+    def test_13_m30_bearish_pullback_conflicts_buy_and_expired_setup_cannot_resurrect_outside_zone(self):
+        bars = [(3655.0, 3656.0, 3654.0, 3655.0)] * 26 + [
+            (3653.5, 3654.0, 3652.0, 3653.0),
+            (3653.0, 3655.0, 3652.8, 3654.8),
+        ]
+        df5 = _build_m5_df_custom(bars, atr_val=1.5)
+        z = Zone(
+            zone_id="SNR_M30_SUP_RESURRECT",
+            symbol="XAUUSDc",
+            timeframe="M30",
+            zone_type="DEMAND",
+            price_low=3646.19,
+            price_high=3653.19,
+            midpoint=3649.69,
+            score=75.0,
+            grade="A",
+            origin_bos={"tipe": "SNR_STRUCTURE", "arah": "bull", "origin_valid": True},
+            fvg_confirmation=None,
+            displacement_strength=1.5,
+            freshness="FRESH",
+            touch_count=0,
+            liquidity_sweep_status="NONE",
+            invalidation_price=3646.19,
+            is_valid=True,
+            rejection_reason="",
+            sl_recommended=3644.50,
+            tp1_recommended=3670.00,
+        )
+        conf_strict = dict(get_auto_trading_config(), AUTO_LOOSE_MODE=False, EARLY_PENDING_ENABLED=False)
+        mt5_m = MockMT5(bid=3653.5, ask=3653.7)
+
+        # 13a) H4=BULLISH, H1=BULLISH, M30=BEARISH (PULLBACK) -> BUY must be blocked with HTF_CONFLICT
+        snap, scan, dec = _make_snapshot_and_scan(
+            z, df5, bid=3653.5, ask=3653.7, h4_bias="BULLISH", h1_bias="BULLISH", m30_status="PULLBACK"
+        )
+        scan["htf_context"]["M30"] = "BEARISH"
+        with tempfile.TemporaryDirectory() as tmp:
+            sm = ExecutionStateManager(state_file=os.path.join(tmp, "st1.json"), auto_load=False)
+            val_m30 = validate_trade_candidate(z, mt5_m, sm, snapshot=snap, scan_result=scan, decision=dec, cfg=conf_strict)
+        self.assertEqual(val_m30["state"], STATE_BLOCKED)
+        self.assertEqual(val_m30["reason_code"], REASON_HTF_CONFLICT)
+
+        # 13b) M30 aligned, but setup already EXPIRED (PRICE_LEFT_ENTRY_RANGE) and live price is outside zone (3653.7 > 3653.19)
+        # -> MUST NOT resurrect into market order outside zone
+        snap2, scan2, dec2 = _make_snapshot_and_scan(
+            z, df5, bid=3653.5, ask=3653.7, h4_bias="BULLISH", h1_bias="BULLISH", m30_status="CONFIRMED"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            sm2 = ExecutionStateManager(state_file=os.path.join(tmp, "st2.json"), auto_load=False)
+            sid = make_setup_id(z.zone_id, "BUY", symbol="XAUUSDc")
+            sm2.update_setup_state(
+                sid,
+                state=STATE_EXPIRED,
+                reason_code=REASON_PRICE_LEFT_ENTRY_RANGE,
+                reason_text="Left entry range",
+                zone_id=z.zone_id,
+            )
+            val_res = validate_trade_candidate(z, mt5_m, sm2, snapshot=snap2, scan_result=scan2, decision=dec2, cfg=conf_strict)
+        self.assertEqual(val_res["state"], STATE_BLOCKED)
+        self.assertEqual(val_res["reason_code"], REASON_PRICE_LEFT_ENTRY_RANGE)
+        self.assertFalse(val_res["can_execute"])
 
 
 if __name__ == "__main__":

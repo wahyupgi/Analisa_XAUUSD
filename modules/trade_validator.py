@@ -645,6 +645,9 @@ def validate_trade_candidate(
         or sc.get("m30_status")
         or "CONFIRMED"
     ).upper()
+    m30_dir_ctx = str(htf_ctx.get("M30") or "").upper()
+    if m30_dir_ctx in ("BULLISH", "BEARISH") and m30_dir_ctx not in m30_status:
+        m30_status = f"{m30_dir_ctx} ({m30_status})"
     has_htf_conflict = bool(htf_ctx.get("has_conflict"))
 
     # 1. Inspeksi Akun & Koneksi MT5
@@ -1030,6 +1033,19 @@ def validate_trade_candidate(
     # =========================================================================
     # LAYER 4: ENTRY TRIGGER & EXECUTION RANGE VALIDATION
     # =========================================================================
+    if (
+        isinstance(existing_rec, dict)
+        and str(existing_rec.get("state") or "").upper() == STATE_EXPIRED
+        and str(existing_rec.get("reason_code") or "").upper() == REASON_PRICE_LEFT_ENTRY_RANGE
+        and is_market_order
+        and not touch.get("live_inside")
+    ):
+        return _build_result(
+            STATE_BLOCKED,
+            REASON_PRICE_LEFT_ENTRY_RANGE,
+            f"Setup {zone.zone_id} sebelumnya sudah EXPIRED (PRICE_LEFT_ENTRY_RANGE); tidak boleh entry market di luar zona sebelum harga masuk kembali ke zona",
+            val_chk="BLOCKED",
+        )
     if not path_eval.get("trigger_passed"):
         p_code = str(path_eval.get("reason_code") or REASON_WAIT_TRIGGER)
         p_msg = str(path_eval.get("reason_text") or "")

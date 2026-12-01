@@ -918,3 +918,20 @@ def get_amd_config() -> dict:
         "AMD_MAX_EVENT_AGE_BARS": _env_cfg("AMD_MAX_EVENT_AGE_BARS", 48, int),      # event lebih tua dianggap basi
         "AMD_LIQUIDITY_NEAR_ATR": _env_cfg("AMD_LIQUIDITY_NEAR_ATR", 1.0, float),   # likuiditas "tepat di balik zona"
     }
+
+
+# =============================================================================
+# TELEGRAM BOT INTEGRATION (modules/telegram_bot.py) — single source of truth
+# =============================================================================
+def get_telegram_config() -> dict:
+    """Konfigurasi integrasi Telegram Bot 2-arah (membaca .env secara live)."""
+    return {
+        "TELEGRAM_ENABLED": _env_cfg("TELEGRAM_ENABLED", True, bool),
+        "TELEGRAM_BOT_TOKEN": _env_cfg("TELEGRAM_BOT_TOKEN", "", str).strip(),
+        "TELEGRAM_CHAT_ID": _env_cfg("TELEGRAM_CHAT_ID", "", str).strip(),
+        "TELEGRAM_POLLING_ENABLED": _env_cfg("TELEGRAM_POLLING_ENABLED", True, bool),
+        "TELEGRAM_POLL_TIMEOUT_SECONDS": max(1, _env_cfg("TELEGRAM_POLL_TIMEOUT_SECONDS", 20, int)),
+        "TELEGRAM_SEND_TIMEOUT_SECONDS": max(1.0, _env_cfg("TELEGRAM_SEND_TIMEOUT_SECONDS", 8.0, float)),
+        "TELEGRAM_NOTIFY_EXECUTION": _env_cfg("TELEGRAM_NOTIFY_EXECUTION", True, bool),
+        "TELEGRAM_NOTIFY_DRY_RUN": _env_cfg("TELEGRAM_NOTIFY_DRY_RUN", False, bool),
+    }

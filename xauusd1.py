@@ -36,6 +36,7 @@ import modules.unified_monitor as _m_unified
 import modules.us_news_radar as _m_news
 import modules.execution_monitor as _m_auto
 import modules.session_amd_engine as _m_amd
+import modules.telegram_bot as _m_tg
 from modules.terminal_ui import print_terminal
 
 # Expose every function, variable, and helper (including _catat_error, _tutup_mt5, etc.)
@@ -89,6 +90,13 @@ def format_command_menu_help():
         "- auto risk        : Audit eksposur akun, daily loss, & risk budget",
         "- auto journal     : Statistik & log jurnal eksekusi otomatis",
         "- auto emergency   : Hentikan eksekusi darurat & batalkan pending scanner",
+        "",
+        "TELEGRAM BOT:",
+        "- telegram status  : Cek status koneksi bot, token (masked), & chat ID",
+        "- telegram detect  : Deteksi Chat ID pengirim /start terbaru ('detect save' untuk simpan)",
+        "- telegram chatid  : Simpan Chat ID tujuan ('telegram chatid <id>')",
+        "- telegram test    : Kirim pesan tes ke Telegram",
+        "- telegram on / off: Aktifkan / matikan integrasi & polling Telegram",
         "",
         "OTHER:",
         "- zona             : Cek status zona supply & demand SMC aktif",
@@ -147,6 +155,30 @@ def parse_cli_command(cmd_str):
     if tokens[0] == "auto":
         sub = tokens[1] if len(tokens) > 1 else "status"
         return {"action": "AUTO", "method": sub.upper(), "detailed": False}
+
+    if tokens[0] in ("telegram", "tg"):
+        sub = tokens[1] if len(tokens) > 1 else "status"
+        return {"action": "TELEGRAM", "method": sub.upper(), "detailed": False}
+
+    if tokens[0] == "news":
+        sub = tokens[1] if len(tokens) > 1 else "SUMMARY"
+        return {"action": "NEWS", "method": sub.upper(), "detailed": ("detail" in tokens)}
+
+    if raw in ("amd", "amd detail", "sesi", "sesi amd", "po3"):
+        return {"action": "AMD", "method": "AMD", "detailed": True}
+
+    if raw in ("diag", "diagnostik", "diagnostic", "scan diag"):
+        return {"action": "DIAG", "method": "SMC", "detailed": True}
+
+    if raw in ("sinyal", "status sinyal", "signal", "setup"):
+        return {"action": "SINYAL", "method": "NONE", "detailed": False}
+
+    if raw.startswith(("ambil ", "tandai ", "skip ", "batal ambil ", "tidak ambil ")):
+        is_batal = raw.startswith(("skip ", "batal ambil ", "tidak ambil "))
+        return {"action": "TANDAI_SINYAL", "method": "SKIP" if is_batal else "AMBIL", "detailed": False}
+
+    if raw in ("chart", "overlay", "chart status", "mt5 chart"):
+        return {"action": "CHART", "method": "STATUS", "detailed": False}
 
     if raw in ("help", "bantuan", "menu", "?", "panduan"):
         return {"action": "HELP", "method": "NONE", "detailed": False}
@@ -248,6 +280,92 @@ def execute_cli_command(cmd_str, snapshot=None, max_cycles=1, smc_runner=None, s
             "auto_result": res_auto,
             "output": res_auto.get("output", ""),
         }
+
+    if act == "TELEGRAM":
+        res_tg = _m_tg.handle_telegram_cli_command(cmd_str)
+        return {
+            "parsed": parsed,
+            "telegram_result": res_tg,
+            "output": res_tg.get("output", ""),
+        }
+
+    if act == "NEWS":
+        txt_news = _m_news.handle_command(
+            str(cmd_str or "").strip().lower(),
+            ask_ai=None,
+            active_signal=SINYAL_AKTIF_DINAMIS,
+        )
+        return {"parsed": parsed, "output": txt_news}
+
+    if act == "AMD":
+        txt_amd = _m_amd.format_session_amd(_m_amd.scan_session_amd(), detailed=True)
+        return {"parsed": parsed, "output": txt_amd}
+
+    if act == "DIAG":
+        snap = snapshot if snapshot is not None else create_market_snapshot()
+        hasil_scan = scan_xauusd_zones(snapshot=snap)
+        txt_diag = format_diagnostic_report(hasil_scan)
+        return {"parsed": parsed, "scan_result": hasil_scan, "output": txt_diag}
+
+    if act == "CHART":
+        from modules.mt5_chart_overlay import get_overlay_status_text
+        return {"parsed": parsed, "output": get_overlay_status_text()}
+
+    if act == "SINYAL":
+        state_aktif = muat_state_sinyal()
+        sig_aktif = SINYAL_AKTIF_DINAMIS or (state_aktif.get("sinyal") if state_aktif else None)
+        sig_lama = SINYAL_SEBELUMNYA_DINAMIS or (state_aktif.get("sinyal_sebelumnya") if state_aktif else None)
+        tick_now = mt5.symbol_info_tick(SYMBOL) if pastikan_mt5_aktif() else None
+        bid_now = tick_now.bid if tick_now else 0.0
+
+        sinyal_ditampilkan = None
+        for cand in (sig_aktif, sig_lama):
+            if cand and isinstance(cand, dict) and cand.get("lo"):
+                st_c, al_c = evaluasi_validitas_sinyal(cand, bid_now)
+                if sinyal_masih_aktif(st_c):
+                    sinyal_ditampilkan = (cand, st_c, al_c)
+                    break
+
+        lines_s = ["=" * 56, "📊 STATUS SINYAL & ZONA TERSIMPAN", f"• Harga Bid MT5: {bid_now:.2f}"]
+        if sinyal_ditampilkan:
+            sig_t, st_t, al_t = sinyal_ditampilkan
+            lbl_eks_t, _, info_eks_t = cek_status_eksekusi_sinyal(sig_t)
+            lines_s.extend([
+                f"🎯 Setup Aktif  : {sig_t['arah']} @ {sig_t['lo']:.2f} - {sig_t['hi']:.2f}",
+                f"• SL / TP1 / TP2: {sig_t['sl']:.2f} | {sig_t['tp1']:.2f} | {sig_t.get('tp2', sig_t['tp1']):.2f}",
+                f"• Status        : [{st_t}] -> {al_t}",
+                f"• Status Akun   : {lbl_eks_t} ({info_eks_t})",
+            ])
+        else:
+            lines_s.append("🎯 Status Sinyal: WAIT / BELUM ADA SETUP AKTIF")
+
+        if state_aktif:
+            lines_s.append(f"• Disimpan      : {state_aktif.get('waktu_simpan', '-')}")
+            if state_aktif.get("bawah"):
+                lb, hb, jb = state_aktif["bawah"]
+                lines_s.append(f"• Demand Bawah  : {lb:.2f} - {hb:.2f} (SL {jb:.2f})")
+            if state_aktif.get("atas"):
+                la, ha, ja = state_aktif["atas"]
+                lines_s.append(f"• Supply Atas   : {la:.2f} - {ha:.2f} (SL {ja:.2f})")
+        lines_s.append("=" * 56)
+        return {"parsed": parsed, "output": "\n".join(lines_s)}
+
+    if act == "TANDAI_SINYAL":
+        raw_l = str(cmd_str or "").strip().lower()
+        angka_list = [int(x) for x in re.findall(r"\d+", raw_l)]
+        if not angka_list and "terakhir" in raw_l and os.path.exists(FILE_JURNAL_SINYAL):
+            with open(FILE_JURNAL_SINYAL, "r", encoding="utf-8") as f_cnt:
+                jml_baris = len(list(csv.DictReader(f_cnt)))
+            if jml_baris > 0:
+                angka_list = [jml_baris]
+        if not angka_list:
+            return {"parsed": parsed, "output": "Format: ambil <nomor> (contoh: ambil 7) atau skip <nomor>."}
+        status_set = "TIDAK (MANUAL)" if method == "SKIP" else "YA (MANUAL)"
+        ok_t, info_t = tandai_sinyal_diambil_jurnal(angka_list, status_set, mode_by_id=False)
+        if ok_t:
+            label_aksi = "DIHAPUS dari daftar diambil" if method == "SKIP" else "DITANDAI sebagai DIAMBIL"
+            return {"parsed": parsed, "output": f"[BERHASIL] Zona {info_t} telah {label_aksi}."}
+        return {"parsed": parsed, "output": f"[GAGAL] {info_t}"}
 
     if act == "HELP":
         return {
@@ -395,6 +513,13 @@ def main():
     except Exception as _e_amon:
         _catat_error("startup_auto_monitor", _e_amon)
 
+    # Jalankan Telegram Bot Service (sender async + polling 2-arah bila aktif & token terkonfigurasi)
+    try:
+        _tg_bot = _m_tg.get_telegram_bot()
+        _tg_bot.start()
+    except Exception as _e_tg:
+        _catat_error("startup_telegram_bot", _e_tg)
+
     riwayat_chat = []
 
     while True:
@@ -424,6 +549,14 @@ def main():
                 print_terminal("\n" + str(res_auto_cli.get("output") or ""))
             except Exception as e_auto_cli:
                 print_terminal(f"\n[ERROR AUTO COMMAND]: {e_auto_cli}")
+            continue
+
+        if cmd in ("telegram", "tg") or cmd.startswith(("telegram ", "tg ")):
+            try:
+                res_tg_cli = _m_tg.handle_telegram_cli_command(tanya)
+                print_terminal("\n" + str(res_tg_cli.get("output") or ""))
+            except Exception as e_tg_cli:
+                print_terminal(f"\n[ERROR TELEGRAM COMMAND]: {e_tg_cli}")
             continue
 
         if cmd in ("sinyal", "status", "status sinyal", "signal", "setup"):
@@ -968,6 +1101,10 @@ if __name__ == "__main__":
     try:
         main()
     finally:
+        try:
+            _m_tg.get_telegram_bot().stop(timeout=2.0)
+        except Exception:
+            pass
         try:
             _m_auto.get_auto_execution_monitor().stop_background(timeout=2.0)
         except Exception:

@@ -285,6 +285,7 @@ class MT5ExecutionEngine:
         state_mgr: Optional[ExecutionStateManager] = None,
         journal: Optional[Any] = None,
         cfg: Optional[Dict[str, Any]] = None,
+        notifier: Any = None,
     ):
         if mt5_api is None:
             import MetaTrader5 as _mt5_mod
@@ -294,6 +295,49 @@ class MT5ExecutionEngine:
         self.state_mgr = state_mgr
         self.journal = journal
         self.cfg = cfg or get_auto_trading_config()
+        if notifier is not None:
+            self.notifier = notifier
+        elif mt5_api is None:
+            try:
+                from modules.telegram_bot import get_telegram_bot
+                self.notifier = get_telegram_bot()
+            except Exception:
+                self.notifier = None
+        else:
+            self.notifier = None
+
+    def _notify_execution(
+        self,
+        exec_result: Dict[str, Any],
+        validation_result: Dict[str, Any],
+        acc_info: Optional[Dict[str, Any]],
+        is_scale_in: bool = False,
+    ) -> None:
+        if self.notifier is None:
+            return
+        try:
+            self.notifier.notify_order_executed(
+                exec_result, validation_result, acc_info=acc_info, is_scale_in=is_scale_in
+            )
+        except Exception as exc:
+            _catat_error("telegram_notify_exec", exc)
+
+    def _notify_pending_cancelled(
+        self,
+        ticket: int,
+        symbol: str,
+        reason: str,
+        order_info: Optional[Dict[str, Any]],
+        cancel_result: Dict[str, Any],
+    ) -> None:
+        if self.notifier is None:
+            return
+        try:
+            self.notifier.notify_pending_cancelled(
+                ticket=ticket, symbol=symbol, reason=reason, order_info=order_info, cancel_result=cancel_result
+            )
+        except Exception as exc:
+            _catat_error("telegram_notify_cancel", exc)
 
     def execute_validated_setup(
         self,
@@ -700,7 +744,7 @@ class MT5ExecutionEngine:
                 actual_entry=exec_price, actual_lot=lot, actual_rr=sl_tp_recheck["actual_rr"],
                 spread=live_spread, retcode=0, reason="DRY_RUN_NO_BROKER_ORDER", latency_ms=latency_ms,
             )
-            return {
+            dry_res = {
                 "executed": False,
                 "simulated": True,
                 "state": "ENTRY_READY",
@@ -716,6 +760,8 @@ class MT5ExecutionEngine:
                 "actual_rr": sl_tp_recheck["actual_rr"],
                 "latency_ms": latency_ms,
             }
+            self._notify_execution(dry_res, validation_result, acc_check, is_scale_in=is_scale_in)
+            return dry_res
 
         # ---------------------------------------------------------------------
         # SUSUN REQUEST MT5 -> ORDER_CHECK() -> ORDER_SEND()
@@ -923,7 +969,7 @@ class MT5ExecutionEngine:
                     spread=live_spread, retcode=send_rc, order_ticket=r_tkt, position_ticket=r_tkt if r_kind != "ORDER" else 0,
                     reason="RECONCILED_AFTER_TIMEOUT", latency_ms=latency_ms,
                 )
-                return {
+                recon_res = {
                     "executed": True,
                     "reconciled": True,
                     "simulated": False,
@@ -941,6 +987,8 @@ class MT5ExecutionEngine:
                     "latency_ms": latency_ms,
                     "setup_id": setup_id,
                 }
+                self._notify_execution(recon_res, validation_result, acc_check, is_scale_in=is_scale_in)
+                return recon_res
 
             amb_msg = f"Hasil order_send ambigu/timeout (retcode={send_rc}) dan tidak ditemukan pada rekonsiliasi; tidak melakukan blind retry"
             if sm is not None:
@@ -1077,7 +1125,7 @@ class MT5ExecutionEngine:
             reason="PARTIAL_FILL" if is_partial else REASON_OK, latency_ms=latency_ms,
         )
 
-        return {
+        exec_out = {
             "executed": True,
             "simulated": False,
             "partial_fill": is_partial,
@@ -1103,6 +1151,8 @@ class MT5ExecutionEngine:
             "expiration_warning": exp_warning,
             "setup_id": setup_id,
         }
+        self._notify_execution(exec_out, validation_result, acc_check, is_scale_in=is_scale_in)
+        return exec_out
 
     # -------------------------------------------------------------------------
     # PENDING ORDER CANCELLATION, SL/TP MODIFICATION, & EMERGENCY CLOSE
@@ -1140,10 +1190,19 @@ class MT5ExecutionEngine:
         if not is_scanner_owned_item(target_ord, magic):
             return {"cancelled": False, "already_filled": False, "reason": "MANUAL_ORDER_PROTECTED"}
 
+        ord_snapshot = {
+            "symbol": str(getattr(target_ord, "symbol", symbol) or symbol),
+            "type": int(getattr(target_ord, "type", 0) or 0),
+            "price_open": float(getattr(target_ord, "price_open", 0.0) or 0.0),
+            "sl": float(getattr(target_ord, "sl", 0.0) or 0.0),
+            "tp": float(getattr(target_ord, "tp", 0.0) or 0.0),
+            "volume": float(getattr(target_ord, "volume_current", getattr(target_ord, "volume_initial", 0.0)) or 0.0),
+        }
+
         req = {
             "action": getattr(self.mt5, "TRADE_ACTION_REMOVE", 8),
             "order": tkt,
-            "symbol": str(getattr(target_ord, "symbol", symbol) or symbol),
+            "symbol": ord_snapshot["symbol"],
             "magic": magic,
             "comment": f"CANCEL_{reason[:20]}" if reason else "CANCEL_SCANNER",
         }
@@ -1172,12 +1231,21 @@ class MT5ExecutionEngine:
 
         is_gone = len([o for o in rem_orders if int(getattr(o, "ticket", 0) or 0) == tkt]) == 0
         ok = (rc in (RETCODE_DONE, RETCODE_CANCEL, 0)) or is_gone
-        return {
+        res_dict = {
             "cancelled": ok,
             "already_filled": False,
             "retcode": rc,
             "reason": reason or ("CANCELLED" if ok else f"CANCEL_FAILED_{rc}"),
         }
+        if ok:
+            self._notify_pending_cancelled(
+                ticket=tkt,
+                symbol=req["symbol"],
+                reason=res_dict["reason"],
+                order_info=ord_snapshot,
+                cancel_result=res_dict,
+            )
+        return res_dict
 
     def modify_scanner_position_sl_tp(
         self,

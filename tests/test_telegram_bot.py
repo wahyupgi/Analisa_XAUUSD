@@ -1,0 +1,567 @@
+# -*- coding: utf-8 -*-
+"""
+tests/test_telegram_bot.py
+Unit & Integration Test Suite untuk integrasi Telegram Bot 2-arah:
+- 100% offline dengan Mock HTTP Client & Mock MT5 (tanpa jaringan & tanpa order live).
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+import xauusd1
+from modules.config import SCANNER_MAGIC_NUMBER, get_auto_trading_config, get_telegram_config
+from modules.execution_engine import MT5ExecutionEngine, RETCODE_DONE
+from modules.execution_state import (
+    ExecutionStateManager,
+    STATE_ENTRY_READY,
+    STATE_ORDER_PLACED,
+    STATE_POSITION_ACTIVE,
+)
+from modules.telegram_bot import (
+    TelegramBotService,
+    format_execution_notification,
+    format_pending_cancelled_notification,
+    handle_telegram_cli_command,
+    mask_telegram_token,
+    split_telegram_message,
+)
+from tests.test_adaptive_auto_trading import MockMT5
+
+
+class MockHTTPResponse:
+    def __init__(self, status_code: int = 200, json_data: Any = None, text: str = ""):
+        self.status_code = status_code
+        self._json = json_data if json_data is not None else {"ok": True, "result": {}}
+        self.text = text
+
+    def json(self):
+        return self._json
+
+
+class MockHTTPClient:
+    def __init__(self, fail_exc: Exception = None):
+        self.calls: List[Dict[str, Any]] = []
+        self.fail_exc = fail_exc
+        self.get_me_result = {"id": 9229688275, "is_bot": True, "username": "XauusdSmcBot"}
+        self.updates_queue: List[Dict[str, Any]] = []
+
+    def post(self, url: str, json: Dict[str, Any] = None, timeout: float = 10.0):
+        self.calls.append({"url": url, "json": dict(json or {}), "timeout": timeout})
+        if self.fail_exc is not None:
+            raise self.fail_exc
+        method = url.rsplit("/", 1)[-1]
+        if method == "getMe":
+            return MockHTTPResponse(200, {"ok": True, "result": self.get_me_result})
+        if method == "getUpdates":
+            return MockHTTPResponse(200, {"ok": True, "result": list(self.updates_queue)})
+        if method == "sendMessage":
+            return MockHTTPResponse(200, {"ok": True, "result": {"message_id": len(self.calls)}})
+        if method in ("setMyCommands", "sendChatAction"):
+            return MockHTTPResponse(200, {"ok": True, "result": True})
+        return MockHTTPResponse(200, {"ok": True, "result": {}})
+
+
+def _make_validation_result(
+    direction: str = "BUY",
+    execution_type: str = "MARKET",
+    entry_mode: str = "ADAPTIVE_ENTRY",
+    entry: float = 3645.30,
+    sl: float = 3640.00,
+    tp1: float = 3650.60,
+    final_lot: float = 0.02,
+    is_scale_in: bool = False,
+    setup_id: str = "SETUP_TG_TEST_01",
+    zone_id: str = "Z_H1_DEMAND_1",
+) -> Dict[str, Any]:
+    return {
+        "setup_id": setup_id,
+        "symbol": "XAUUSDc",
+        "direction": direction,
+        "entry_mode": entry_mode,
+        "state": STATE_ENTRY_READY,
+        "can_execute": True,
+        "final_lot": final_lot,
+        "target_lot": final_lot,
+        "is_scale_in": is_scale_in,
+        "zone_quality": "STRONG",
+        "zone": {
+            "zone_id": zone_id,
+            "timeframe": "H1",
+            "grade": "A",
+            "score": 86.5,
+            "bos_candle_time": "2026-12-01 07:00",
+        },
+        "trade_plan": {
+            "direction": direction,
+            "order_type": execution_type,
+            "execution_type": execution_type,
+            "entry": entry,
+            "sl": sl,
+            "tp": tp1,
+            "tp1": tp1,
+            "rr": 1.0,
+        },
+        "lot_decision": {"target_lot": final_lot, "final_lot": final_lot},
+        "triggers": {"primary_trigger": "Rejection"},
+    }
+
+
+class TestTelegramBotIntegration(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.state_path = os.path.join(self.tmpdir.name, "state_auto.json")
+        self.state_mgr = ExecutionStateManager(state_file=self.state_path)
+        self.state_mgr.authorize_account(
+            login=88001122,
+            server="Broker-Real",
+            currency="IDC",
+            account_mode="REAL",
+            real_confirmed=True,
+            balance=15_000_000.0,
+            equity=15_000_000.0,
+        )
+        self.state_mgr.set_trading_mode("FULL_AUTO", auto_trading=True, clear_emergency=True)
+
+        self.cfg_state = {
+            "TELEGRAM_ENABLED": True,
+            "TELEGRAM_BOT_TOKEN": "999999999:TEST_SECRET_TOKEN_XYZ1234",
+            "TELEGRAM_CHAT_ID": "123456789",
+            "TELEGRAM_POLLING_ENABLED": True,
+            "TELEGRAM_POLL_TIMEOUT_SECONDS": 5,
+            "TELEGRAM_SEND_TIMEOUT_SECONDS": 3.0,
+            "TELEGRAM_NOTIFY_EXECUTION": True,
+            "TELEGRAM_NOTIFY_DRY_RUN": False,
+        }
+        self.http = MockHTTPClient()
+        self.cmd_calls: List[str] = []
+
+        def _mock_cmd(cmd: str) -> Dict[str, Any]:
+            self.cmd_calls.append(cmd)
+            return {"ok": True, "output": f"CMD_OK:{cmd}"}
+
+        def _env_set(k: str, v: str) -> bool:
+            self.cfg_state[k] = v
+            return True
+
+        self.bot = TelegramBotService(
+            cfg_loader=lambda: dict(self.cfg_state),
+            http_client=self.http,
+            command_handler=_mock_cmd,
+            env_setter=_env_set,
+        )
+
+    def tearDown(self):
+        self.bot.stop(timeout=1.0)
+        self.tmpdir.cleanup()
+
+    def test_01_config_and_token_masking(self):
+        cfg = get_telegram_config()
+        self.assertIn("TELEGRAM_BOT_TOKEN", cfg)
+        self.assertIn("TELEGRAM_CHAT_ID", cfg)
+        self.assertIn("TELEGRAM_NOTIFY_DRY_RUN", cfg)
+
+        masked = mask_telegram_token(self.cfg_state["TELEGRAM_BOT_TOKEN"])
+        self.assertNotIn("TEST_SECRET_TOKEN", masked)
+        self.assertTrue(masked.endswith("1234"))
+
+        status_txt = self.bot.format_status_text()
+        self.assertNotIn("TEST_SECRET_TOKEN", status_txt)
+        self.assertIn("123456789", status_txt)
+
+    def test_02_execution_notification_variants_and_dryrun(self):
+        val_mkt = _make_validation_result(direction="BUY", execution_type="MARKET")
+        ex_mkt = {
+            "executed": True,
+            "simulated": False,
+            "state": STATE_POSITION_ACTIVE,
+            "position_ticket": 50001,
+            "order_ticket": 50001,
+            "actual_entry": 3645.30,
+            "actual_sl": 3640.00,
+            "actual_tp": 3650.60,
+            "actual_lot": 0.02,
+            "target_lot": 0.02,
+            "actual_rr": 1.0,
+            "retcode": RETCODE_DONE,
+            "slippage": 0.05,
+            "latency_ms": 12.4,
+            "setup_id": "SETUP_TG_TEST_01",
+        }
+        msg_mkt = format_execution_notification(ex_mkt, val_mkt, acc_info={"account_mode": "REAL", "currency": "IDC"})
+        self.assertIn("BUY MARKET TERBUKA", msg_mkt)
+        self.assertIn("#50001", msg_mkt)
+        self.assertIn("3645.30", msg_mkt)
+
+        msg_scale = format_execution_notification(ex_mkt, val_mkt, acc_info={"account_mode": "REAL", "currency": "IDC"}, is_scale_in=True)
+        self.assertIn("SCALE-IN BUY MARKET TERKONFIRMASI", msg_scale)
+
+        ex_lim = dict(ex_mkt, state=STATE_ORDER_PLACED, position_ticket=0, order_ticket=50002, reconciled=True, partial_fill=True)
+        val_lim = _make_validation_result(direction="SELL", execution_type="SELL_LIMIT")
+        msg_lim = format_execution_notification(ex_lim, val_lim, acc_info={"account_mode": "DEMO", "currency": "USD"})
+        self.assertIn("SELL LIMIT TERPASANG", msg_lim)
+        self.assertIn("PARTIAL FILL", msg_lim)
+        self.assertIn("RECONCILED", msg_lim)
+
+        # Rejected order MUST NOT notify
+        self.assertFalse(self.bot.notify_order_executed({"executed": False, "simulated": False}, val_mkt))
+
+        # DRY_RUN suppressed by default
+        ex_dry = {"executed": False, "simulated": True, "simulated_entry": 3645.30, "simulated_lot": 0.01, "sl": 3640.0, "tp": 3650.6}
+        self.assertFalse(self.bot.notify_order_executed(ex_dry, val_mkt))
+
+        # DRY_RUN enabled -> sends with explicit SIMULASI label
+        self.cfg_state["TELEGRAM_NOTIFY_DRY_RUN"] = True
+        self.assertTrue(self.bot.notify_order_executed(ex_dry, val_mkt))
+        self.bot._send_queue.join()
+        send_calls = [c for c in self.http.calls if c["url"].endswith("/sendMessage")]
+        self.assertEqual(len(send_calls), 1)
+        self.assertIn("SIMULASI DRY_RUN", send_calls[0]["json"]["text"])
+
+    def test_03_engine_integration_execute_and_cancel(self):
+        mt5 = MockMT5()
+        cfg = get_auto_trading_config()
+        cfg.update({
+            "MAX_RISK_PER_TRADE_PERCENT": 5.0,
+            "MAX_TOTAL_EXPOSURE_PERCENT": 10.0,
+            "RISK_ADAPTIVE_PERCENT": 5.0,
+            "RISK_EARLY_PENDING_PERCENT": 5.0,
+        })
+        eng = MT5ExecutionEngine(mt5_api=mt5, state_mgr=self.state_mgr, cfg=cfg, notifier=self.bot)
+
+        # 1) Execute BUY LIMIT first (before any active position)
+        val_lim = _make_validation_result(
+            direction="BUY",
+            execution_type="BUY_LIMIT",
+            entry_mode="EARLY_PENDING",
+            entry=3641.00,
+            sl=3637.00,
+            tp1=3645.00,
+            final_lot=0.01,
+            setup_id="SETUP_TG_LIM_02",
+            zone_id="Z_H1_DEMAND_2",
+        )
+        res_lim = eng.execute_validated_setup(val_lim, trading_mode="FULL_AUTO")
+        self.assertTrue(res_lim["executed"], res_lim)
+        lim_ticket = int(res_lim["order_ticket"])
+
+        # 2) Cancel scanner pending order -> MUST notify
+        c_ok = eng.cancel_scanner_pending_order(lim_ticket, symbol="XAUUSDc", reason="ZONE_INVALIDATED")
+        self.assertTrue(c_ok["cancelled"])
+
+        # 3) Execute BUY MARKET
+        val_mkt = _make_validation_result(direction="BUY", execution_type="MARKET", entry=3645.30, sl=3640.00, tp1=3650.60, final_lot=0.02)
+        res_mkt = eng.execute_validated_setup(val_mkt, trading_mode="FULL_AUTO")
+        self.assertTrue(res_mkt["executed"], res_mkt)
+
+        # 4) Manual order protected -> MUST NOT notify
+        mt5.orders.append(SimpleNamespace(
+            ticket=99001, symbol="XAUUSDc", type=mt5.ORDER_TYPE_BUY_LIMIT,
+            volume_current=0.05, price_open=3610.0, sl=3600.0, tp=3630.0, magic=0, comment="manual",
+        ))
+        c_manual = eng.cancel_scanner_pending_order(99001, symbol="XAUUSDc", reason="MANUAL_TEST")
+        self.assertFalse(c_manual["cancelled"])
+        self.assertEqual(c_manual["reason"], "MANUAL_ORDER_PROTECTED")
+
+        # 5) Already filled during cancellation -> MUST NOT notify cancel
+        mt5.orders.append(SimpleNamespace(
+            ticket=99002, symbol="XAUUSDc", type=mt5.ORDER_TYPE_BUY_LIMIT,
+            volume_current=0.01, price_open=3615.0, sl=3610.0, tp=3620.0, magic=SCANNER_MAGIC_NUMBER, comment="XAU_S_TEST",
+        ))
+        mt5.fill_pending_during_cancel = True
+        c_filled = eng.cancel_scanner_pending_order(99002, symbol="XAUUSDc", reason="ZONE_EXPIRED")
+        self.assertTrue(c_filled["already_filled"])
+
+        # 6) Non-active order -> MUST NOT notify cancel
+        c_missing = eng.cancel_scanner_pending_order(999999, symbol="XAUUSDc", reason="NOT_THERE")
+        self.assertTrue(c_missing["cancelled"])
+        self.assertEqual(c_missing["reason"], "ORDER_NOT_ACTIVE")
+
+        self.bot._send_queue.join()
+        texts = [c["json"]["text"] for c in self.http.calls if c["url"].endswith("/sendMessage")]
+        self.assertEqual(len(texts), 3)
+        self.assertIn("BUY LIMIT TERPASANG", texts[0])
+        self.assertIn("PENDING ORDER DIBATALKAN", texts[1])
+        self.assertIn("ZONE_INVALIDATED", texts[1])
+        self.assertIn("BUY MARKET TERBUKA", texts[2])
+
+    def test_04_notification_http_failure_never_breaks_execution(self):
+        broken_http = MockHTTPClient(fail_exc=RuntimeError("network down 999999999:TEST_SECRET_TOKEN_XYZ1234"))
+        broken_bot = TelegramBotService(
+            cfg_loader=lambda: dict(self.cfg_state),
+            http_client=broken_http,
+            command_handler=lambda c: {"ok": True, "output": c},
+        )
+        try:
+            mt5 = MockMT5()
+            cfg = get_auto_trading_config()
+            cfg.update({"MAX_RISK_PER_TRADE_PERCENT": 5.0, "MAX_TOTAL_EXPOSURE_PERCENT": 10.0, "RISK_ADAPTIVE_PERCENT": 5.0})
+            eng = MT5ExecutionEngine(mt5_api=mt5, state_mgr=self.state_mgr, cfg=cfg, notifier=broken_bot)
+            val = _make_validation_result(direction="BUY", execution_type="MARKET")
+            res = eng.execute_validated_setup(val, trading_mode="FULL_AUTO")
+            self.assertTrue(res["executed"])
+            broken_bot._send_queue.join()
+            # Token must be redacted from _last_error
+            self.assertNotIn("TEST_SECRET_TOKEN", broken_bot._last_error)
+        finally:
+            broken_bot.stop(timeout=1.0)
+
+    def test_05_two_way_command_dispatch_and_security(self):
+        # Authorized commands (including @BotName suffix)
+        for tg_cmd, expected_cli in [
+            ("/status", "auto status"),
+            ("/status@XauusdSmcBot", "auto status"),
+            ("/positions", "auto positions"),
+            ("/orders", "auto orders"),
+            ("/risk", "auto risk"),
+            ("/auto off", "auto off"),
+            ("/emergency", "auto emergency"),
+        ]:
+            reply = self.bot.process_update({"update_id": 1, "message": {"chat": {"id": 123456789}, "text": tg_cmd}})
+            self.assertIn(f"CMD_OK:{expected_cli}", reply)
+
+        self.assertEqual(
+            self.cmd_calls,
+            ["auto status", "auto status", "auto positions", "auto orders", "auto risk", "auto off", "auto emergency"],
+        )
+
+        # /auto real & /auto on must be refused for REAL safety
+        self.cmd_calls.clear()
+        r_real = self.bot.process_update({"update_id": 2, "message": {"chat": {"id": 123456789}, "text": "/auto real"}})
+        self.assertIn("DITOLAK", r_real)
+        r_on = self.bot.process_update({"update_id": 3, "message": {"chat": {"id": 123456789}, "text": "/auto on"}})
+        self.assertIn("DITOLAK", r_on)
+        self.assertEqual(self.cmd_calls, [])
+
+        # Unauthorized chat MUST be silently ignored
+        r_unauth = self.bot.process_update({"update_id": 4, "message": {"chat": {"id": 999888777}, "text": "/emergency"}})
+        self.assertIsNone(r_unauth)
+        self.assertEqual(self.cmd_calls, [])
+
+        # Empty TELEGRAM_CHAT_ID: /start & plain text guide pairing, control commands blocked
+        self.cfg_state["TELEGRAM_CHAT_ID"] = ""
+        r_start = self.bot.process_update({"update_id": 5, "message": {"chat": {"id": 555444333, "first_name": "Budi"}, "text": "/start"}})
+        self.assertIn("555444333", r_start)
+        self.assertIn("telegram chatid 555444333", r_start)
+        r_plain_unpaired = self.bot.process_update({"update_id": 6, "message": {"chat": {"id": 555444333}, "text": "test"}})
+        self.assertIn("555444333", r_plain_unpaired)
+        self.assertIn("telegram chatid 555444333", r_plain_unpaired)
+        r_blocked = self.bot.process_update({"update_id": 7, "message": {"chat": {"id": 555444333}, "text": "/status"}})
+        self.assertIn("belum dikonfigurasi", r_blocked)
+        self.assertEqual(self.cmd_calls, [])
+
+        # Paired TELEGRAM_CHAT_ID: plain text without '/' is ignored
+        self.cfg_state["TELEGRAM_CHAT_ID"] = "123456789"
+        r_plain_paired = self.bot.process_update({"update_id": 8, "message": {"chat": {"id": 123456789}, "text": "test"}})
+        self.assertIsNone(r_plain_paired)
+
+    def test_06_offset_priming_skips_stale_updates(self):
+        # 1) When already paired: skips stale updates without replying or executing commands
+        self.http.updates_queue = [
+            {"update_id": 100, "message": {"chat": {"id": 123456789}, "text": "/emergency"}},
+            {"update_id": 105, "message": {"chat": {"id": 123456789}, "text": "/auto off"}},
+        ]
+        self.bot._prime_offset_if_needed()
+        self.assertEqual(self.bot._offset, 106)
+        self.assertEqual(self.cmd_calls, [])
+        self.assertIn("123456789", self.bot._seen_chats)
+        sends_paired = [c for c in self.http.calls if c["url"].endswith("/sendMessage")]
+        self.assertEqual(len(sends_paired), 0)
+
+        # 2) When unpaired (TELEGRAM_CHAT_ID empty): sends single pairing reply without executing commands
+        self.bot._offset = None
+        self.bot._seen_chats.clear()
+        self.http.calls.clear()
+        self.cfg_state["TELEGRAM_CHAT_ID"] = ""
+        now_ts = int(time.time())
+        self.http.updates_queue = [
+            {"update_id": 200, "message": {"chat": {"id": 555444333}, "date": now_ts - 10, "text": "/start"}},
+            {"update_id": 201, "message": {"chat": {"id": 555444333}, "date": now_ts - 5, "text": "/emergency"}},
+            {"update_id": 202, "message": {"chat": {"id": 555444333}, "date": now_ts - 2, "text": "test"}},
+        ]
+        self.bot._prime_offset_if_needed()
+        self.assertEqual(self.bot._offset, 203)
+        self.assertEqual(self.cmd_calls, [])
+        self.assertIn("555444333", self.bot._seen_chats)
+        sends_unpaired = [c for c in self.http.calls if c["url"].endswith("/sendMessage")]
+        self.assertEqual(len(sends_unpaired), 1)
+        self.assertIn("555444333", sends_unpaired[0]["json"]["text"])
+        self.assertIn("telegram chatid 555444333", sends_unpaired[0]["json"]["text"])
+
+    def test_07_message_chunking(self):
+        long_msg = "\n".join(f"Baris ke-{i:03d}: " + ("X" * 80) for i in range(100))
+        chunks = split_telegram_message(long_msg, max_len=3900)
+        self.assertGreater(len(chunks), 1)
+        for ch in chunks:
+            self.assertLessEqual(len(ch), 3900)
+        self.assertEqual("\n".join(chunks).replace("\n", ""), long_msg.replace("\n", ""))
+
+    def test_08_cli_commands_and_parser(self):
+        parsed = xauusd1.parse_cli_command("telegram status")
+        self.assertEqual(parsed["action"], "TELEGRAM")
+        self.assertEqual(parsed["method"], "STATUS")
+        self.assertEqual(xauusd1.parse_cli_command("tg test")["action"], "TELEGRAM")
+
+        res_st = handle_telegram_cli_command("telegram status", bot=self.bot)
+        self.assertTrue(res_st["ok"])
+        self.assertIn("STATUS INTEGRASI TELEGRAM BOT", res_st["output"])
+
+        res_bad = handle_telegram_cli_command("telegram chatid abc", bot=self.bot)
+        self.assertFalse(res_bad["ok"])
+
+        res_cid = handle_telegram_cli_command("telegram chatid -10011223344", bot=self.bot)
+        self.assertTrue(res_cid["ok"])
+        self.assertEqual(self.cfg_state["TELEGRAM_CHAT_ID"], "-10011223344")
+
+        res_tst = handle_telegram_cli_command("telegram test", bot=self.bot)
+        self.assertTrue(res_tst["ok"])
+        self.assertIn("@XauusdSmcBot", res_tst["output"])
+
+        self.http.updates_queue = [
+            {"update_id": 201, "message": {"chat": {"id": 777666555, "type": "private", "first_name": "Trader"}, "text": "/start"}}
+        ]
+        self.bot.stop_polling(timeout=1.0)
+        res_det = handle_telegram_cli_command("telegram detect save", bot=self.bot)
+        self.assertTrue(res_det["ok"])
+        self.assertEqual(self.cfg_state["TELEGRAM_CHAT_ID"], "777666555")
+
+        res_off = handle_telegram_cli_command("telegram off", bot=self.bot)
+        self.assertTrue(res_off["ok"])
+        self.assertEqual(self.cfg_state["TELEGRAM_ENABLED"], "false")
+
+        res_on = handle_telegram_cli_command("telegram on", bot=self.bot)
+        self.assertTrue(res_on["ok"])
+        self.assertEqual(self.cfg_state["TELEGRAM_ENABLED"], "true")
+
+        res_sync = handle_telegram_cli_command("telegram sync", bot=self.bot)
+        self.assertTrue(res_sync["ok"])
+        self.assertTrue(self.bot._commands_registered)
+
+    def test_09_full_telegram_commands_and_menu(self):
+        import re as _re
+
+        self.cmd_calls.clear()
+        expected_routes = [
+            ("/scan", "scan"),
+            ("/scan detail", "scan detail"),
+            ("/scan_detail", "scan detail"),
+            ("/snr", "scan snr"),
+            ("/snr detail", "scan snr detail"),
+            ("/scan_all", "scan gabungan"),
+            ("/scan_all detail", "scan all detail"),
+            ("/zona", "zona"),
+            ("/diag", "diag"),
+            ("/refresh", "refresh"),
+            ("/pantau", "pantau"),
+            ("/pantau detail", "pantau detail"),
+            ("/pantau smc", "pantau smc"),
+            ("/pantau snr detail", "pantau snr detail"),
+            ("/journal", "auto journal"),
+            ("/dryrun", "auto dryrun"),
+            ("/demo", "auto demo"),
+            ("/semi", "auto semi"),
+            ("/approve", "auto approve"),
+            ("/approve S1", "auto approve s1"),
+            ("/reject S1", "auto reject s1"),
+            ("/loose on", "auto loose on"),
+            ("/loose off", "auto loose off"),
+            ("/auto journal", "auto journal"),
+            ("/auto dryrun", "auto dryrun"),
+            ("/auto approve S2", "auto approve s2"),
+            ("/emergency", "auto emergency"),
+            ("/emergency close confirm", "auto emergency close"),
+            ("/news", "news"),
+            ("/news detail", "news detail"),
+            ("/news refresh", "news refresh"),
+            ("/amd", "amd"),
+            ("/amd detail", "amd detail"),
+            ("/audit", "audit"),
+            ("/jurnal", "jurnal"),
+            ("/sinyal", "sinyal"),
+            ("/chart", "chart"),
+            ("/ambil 7", "ambil 7"),
+            ("/skip 7", "skip 7"),
+        ]
+        for tg_cmd, expected_cli in expected_routes:
+            reply = self.bot.process_update({"update_id": 1, "message": {"chat": {"id": 123456789}, "text": tg_cmd}})
+            self.assertEqual(reply, f"CMD_OK:{expected_cli}", f"Mismatch for {tg_cmd}")
+
+        # /emergency close without 'confirm' must ask confirmation and NOT call auto emergency close
+        self.cmd_calls.clear()
+        r_em_warn = self.bot.process_update({"update_id": 2, "message": {"chat": {"id": 123456789}, "text": "/emergency close"}})
+        self.assertIn("confirm", r_em_warn.lower())
+        self.assertEqual(self.cmd_calls, [])
+
+        # /ambil without number returns usage hint
+        r_ambil_hint = self.bot.process_update({"update_id": 3, "message": {"chat": {"id": 123456789}, "text": "/ambil"}})
+        self.assertIn("/ambil 7", r_ambil_hint)
+        self.assertEqual(self.cmd_calls, [])
+
+        # /auto real & /auto on remain strictly blocked
+        self.assertIn("DITOLAK", self.bot.process_update({"update_id": 4, "message": {"chat": {"id": 123456789}, "text": "/auto real"}}))
+        self.assertIn("DITOLAK", self.bot.process_update({"update_id": 5, "message": {"chat": {"id": 123456789}, "text": "/auto on"}}))
+        self.assertEqual(self.cmd_calls, [])
+
+        # /help and /menu return complete clickable shortcuts in a single Telegram message
+        r_help = self.bot.process_update({"update_id": 6, "message": {"chat": {"id": 123456789}, "text": "/help"}})
+        r_menu = self.bot.process_update({"update_id": 7, "message": {"chat": {"id": 123456789}, "text": "/menu"}})
+        self.assertEqual(r_help, r_menu)
+        self.assertLessEqual(len(r_help), 3900)
+        self.assertEqual(len(split_telegram_message(r_help, max_len=3900)), 1)
+        for shortcut in (
+            "/scan", "/scan_detail", "/snr", "/snr_detail", "/scan_all", "/scan_all_detail",
+            "/zona", "/diag", "/refresh", "/pantau", "/pantau_detail", "/pantau_smc", "/pantau_snr",
+            "/status", "/positions", "/orders", "/risk", "/journal",
+            "/dryrun", "/demo", "/semi", "/approve", "/reject", "/loose", "/off", "/emergency",
+            "/news", "/amd", "/audit", "/jurnal", "/sinyal", "/chart", "/ambil", "/skip", "/id", "/help",
+        ):
+            self.assertIn(shortcut, r_help)
+
+        # setMyCommands registration check
+        self.http.calls.clear()
+        reg_res = self.bot.register_bot_commands()
+        self.assertTrue(reg_res["ok"])
+        set_calls = [c for c in self.http.calls if c["url"].endswith("/setMyCommands")]
+        self.assertEqual(len(set_calls), 1)
+        cmds_sent = set_calls[0]["json"]["commands"]
+        self.assertGreaterEqual(len(cmds_sent), 30)
+        for item in cmds_sent:
+            self.assertRegex(item["command"], _re.compile(r"^[a-z0-9_]{1,32}$"))
+            self.assertTrue(3 <= len(item["description"]) <= 256)
+
+    def test_10_command_error_resilience_and_cli_parser(self):
+        # Parser checks for newly wired commands
+        self.assertEqual(xauusd1.parse_cli_command("news detail")["action"], "NEWS")
+        self.assertTrue(xauusd1.parse_cli_command("news detail")["detailed"])
+        self.assertEqual(xauusd1.parse_cli_command("amd")["action"], "AMD")
+        self.assertEqual(xauusd1.parse_cli_command("diag")["action"], "DIAG")
+        self.assertEqual(xauusd1.parse_cli_command("sinyal")["action"], "SINYAL")
+        self.assertEqual(xauusd1.parse_cli_command("ambil 7")["action"], "TANDAI_SINYAL")
+        self.assertEqual(xauusd1.parse_cli_command("skip 7")["method"], "SKIP")
+        self.assertEqual(xauusd1.parse_cli_command("chart")["action"], "CHART")
+
+        # Command handler exception must reply cleanly with [ERROR]
+        err_bot = TelegramBotService(
+            cfg_loader=lambda: dict(self.cfg_state),
+            http_client=self.http,
+            command_handler=lambda _cmd: (_ for _ in ()).throw(RuntimeError("boom test")),
+        )
+        try:
+            reply = err_bot.process_update({"update_id": 1, "message": {"chat": {"id": 123456789}, "text": "/scan"}})
+            self.assertIn("[ERROR]", reply)
+            self.assertIn("boom test", reply)
+        finally:
+            err_bot.stop(timeout=1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

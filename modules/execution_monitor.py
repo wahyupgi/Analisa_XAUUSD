@@ -62,6 +62,7 @@ class AutoExecutionMonitor:
         symbol: str = SYMBOL,
         cfg: Optional[Dict[str, Any]] = None,
         connect_fn: Optional[Callable[[], bool]] = None,
+        notifier: Any = None,
     ):
         if mt5_api is None:
             import MetaTrader5 as _mt5_mod
@@ -74,7 +75,7 @@ class AutoExecutionMonitor:
         self.state_mgr = state_mgr or get_execution_state_manager()
         self.journal = journal or get_execution_journal()
         self.engine = MT5ExecutionEngine(
-            mt5_api=self.mt5, state_mgr=self.state_mgr, journal=self.journal, cfg=self.cfg
+            mt5_api=self.mt5, state_mgr=self.state_mgr, journal=self.journal, cfg=self.cfg, notifier=notifier
         )
         self.order_mgr = PendingOrderManager(
             exec_engine=self.engine, state_mgr=self.state_mgr, cfg=self.cfg

@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import pandas as pd
 
@@ -21,6 +22,8 @@ from modules.mt5_chart_overlay import (
     _to_mt5_epoch,
     build_overlay_rows,
     export_mt5_chart_overlay,
+    get_overlay_status_text,
+    install_mql5_indicator,
     resolve_mt5_overlay_paths,
 )
 
@@ -263,6 +266,26 @@ class TestMT5ChartOverlay(unittest.TestCase):
         self.assertIn("void OnDeinit(", src)
         # Pastikan ASCII-only agar aman dikompilasi MetaEditor
         self.assertTrue(all(ord(ch) < 128 for ch in src))
+
+    def test_install_mql5_indicator_copies_mq5_and_ex5_and_updates_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            class _DummyTerminalAPI:
+                def terminal_info(self):
+                    return SimpleNamespace(data_path=tmp, commondata_path=tmp)
+
+            stub = _DummyTerminalAPI()
+            res = install_mql5_indicator(mt5_api=stub)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["ex5_copied"])
+            mq5_dst = os.path.join(tmp, "MQL5", "Indicators", "XAUUSD_ZoneOverlay.mq5")
+            ex5_dst = os.path.join(tmp, "MQL5", "Indicators", "XAUUSD_ZoneOverlay.ex5")
+            self.assertTrue(os.path.isfile(mq5_dst))
+            self.assertTrue(os.path.isfile(ex5_dst))
+            self.assertEqual(res["dst_path"], mq5_dst)
+            self.assertEqual(res["ex5_dst_path"], ex5_dst)
+
+            status_txt = get_overlay_status_text(mt5_api=stub)
+            self.assertIn(".ex5 siap pakai", status_txt)
 
 
 if __name__ == "__main__":

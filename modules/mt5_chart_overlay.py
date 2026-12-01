@@ -522,7 +522,8 @@ def export_mt5_chart_overlay(
 
 def install_mql5_indicator(mt5_api: Any = None) -> Dict[str, Any]:
     """
-    Salin `mql5/XAUUSD_ZoneOverlay.mq5` dari workspace ke folder `<data_path>/MQL5/Indicators/` milik MT5 aktif.
+    Salin `mql5/XAUUSD_ZoneOverlay.mq5` (dan `.ex5` jika tersedia) dari workspace
+    ke folder `<data_path>/MQL5/Indicators/` milik MT5 aktif.
     """
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     src_path = os.path.join(root_dir, "mql5", "XAUUSD_ZoneOverlay.mq5")
@@ -543,10 +544,20 @@ def install_mql5_indicator(mt5_api: Any = None) -> Dict[str, Any]:
     dst_path = os.path.join(ind_dir, "XAUUSD_ZoneOverlay.mq5")
     shutil.copy2(src_path, dst_path)
 
+    src_ex5 = os.path.join(root_dir, "mql5", "XAUUSD_ZoneOverlay.ex5")
+    dst_ex5 = os.path.join(ind_dir, "XAUUSD_ZoneOverlay.ex5")
+    ex5_copied = False
+    if os.path.isfile(src_ex5):
+        shutil.copy2(src_ex5, dst_ex5)
+        ex5_copied = True
+
     return {
         "ok": True,
         "src_path": src_path,
         "dst_path": dst_path,
+        "ex5_src_path": src_ex5 if ex5_copied else "",
+        "ex5_dst_path": dst_ex5 if ex5_copied else "",
+        "ex5_copied": ex5_copied,
         "overlay_paths": resolve_mt5_overlay_paths(mt5_api=mt5_api),
     }
 
@@ -557,7 +568,16 @@ def get_overlay_status_text(mt5_api: Any = None) -> str:
     paths = resolve_mt5_overlay_paths(mt5_api=mt5_api)
     t_info = _query_terminal_info(mt5_api=mt5_api)
     data_path = str(getattr(t_info, "data_path", "") or "").strip() if t_info is not None else ""
-    ind_installed = bool(data_path and os.path.isfile(os.path.join(data_path, "MQL5", "Indicators", "XAUUSD_ZoneOverlay.mq5")))
+    mq5_installed = bool(data_path and os.path.isfile(os.path.join(data_path, "MQL5", "Indicators", "XAUUSD_ZoneOverlay.mq5")))
+    ex5_installed = bool(data_path and os.path.isfile(os.path.join(data_path, "MQL5", "Indicators", "XAUUSD_ZoneOverlay.ex5")))
+    if mq5_installed and ex5_installed:
+        ind_status = "TERPASANG (.mq5 + .ex5 siap pakai)"
+    elif ex5_installed:
+        ind_status = "TERPASANG (.ex5 siap pakai)"
+    elif mq5_installed:
+        ind_status = "TERPASANG (.mq5 — perlu Compile F7 di MetaEditor)"
+    else:
+        ind_status = "BELUM DI-COPY (jalankan: chart install)"
     cnt = _LAST_COUNTS_CACHE.get("counts") or {}
 
     lines = [
@@ -566,7 +586,7 @@ def get_overlay_status_text(mt5_api: Any = None) -> str:
         "=" * 70,
         f"Status Export    : {'AKTIF' if enabled else 'NONAKTIF'}",
         f"File Overlay     : {_overlay_filename()}",
-        f"Indikator MQL5   : {'TERPASANG' if ind_installed else 'BELUM DI-COPY (jalankan: chart install)'}",
+        f"Indikator MQL5   : {ind_status}",
         f"Update Terakhir  : {_LAST_COUNTS_CACHE.get('updated_at', '-')}",
         f"Jumlah Zona      : SMC={cnt.get('smc', 0)} | SNR={cnt.get('snr', 0)} | FVG={cnt.get('fvg', 0)} | Plan={cnt.get('plan', 0)}",
         "Lokasi Target    :",
@@ -580,9 +600,9 @@ def get_overlay_status_text(mt5_api: Any = None) -> str:
     lines.extend([
         "-" * 70,
         "Cara Aktifkan di MT5:",
-        "  1. Ketik 'chart install' di CLI ini untuk menyalin XAUUSD_ZoneOverlay.mq5 ke MT5.",
-        "  2. Buka MetaEditor dari MT5 (F4) -> buka Indicators\\XAUUSD_ZoneOverlay.mq5 -> Compile (F7).",
-        "  3. Di MT5 Navigator -> Indicators -> drag 'XAUUSD_ZoneOverlay' ke chart XAUUSD.",
+        "  1. Ketik 'chart install' di CLI ini untuk menyalin XAUUSD_ZoneOverlay (.mq5 & .ex5) ke MT5.",
+        "  2. Di MT5 tekan Ctrl+N (Navigator) -> klik kanan Indicators -> Refresh -> drag 'XAUUSD_ZoneOverlay' ke chart XAUUSD.",
+        "     (Compile F4/F7 di MetaEditor hanya diperlukan jika file .ex5 tidak ada atau sumber .mq5 diubah.)",
         "=" * 70,
     ])
     return "\n".join(lines)

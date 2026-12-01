@@ -723,8 +723,10 @@ def main():
                 from modules.mt5_chart_overlay import export_mt5_chart_overlay, install_mql5_indicator
                 inst = install_mql5_indicator()
                 if inst.get("ok"):
-                    print_terminal("\n[✅ BERHASIL]: Indikator XAUUSD_ZoneOverlay.mq5 disalin ke MT5:")
-                    print_terminal(f"   Tujuan : {inst.get('dst_path')}")
+                    print_terminal("\n[✅ BERHASIL]: Indikator XAUUSD_ZoneOverlay disalin ke MT5:")
+                    print_terminal(f"   Tujuan (.mq5): {inst.get('dst_path')}")
+                    if inst.get("ex5_copied"):
+                        print_terminal(f"   Tujuan (.ex5): {inst.get('ex5_dst_path')}")
                     try:
                         snap_ov = create_market_snapshot()
                         scan_ov = scan_xauusd_zones(snapshot=snap_ov)
@@ -750,8 +752,12 @@ def main():
                     except Exception as e_ov_exp:
                         print_terminal(f"   [INFO]: Ekspor awal zona tertunda ({e_ov_exp}) — jalankan 'scan' / 'scan all'.")
                     print_terminal("   Langkah berikutnya di MT5:")
-                    print_terminal("   1. Tekan F4 di MT5 (buka MetaEditor) -> buka Indicators\\XAUUSD_ZoneOverlay.mq5 -> tekan F7 (Compile).")
-                    print_terminal("   2. Di MT5 tekan Ctrl+N (Navigator) -> Indicators -> drag 'XAUUSD_ZoneOverlay' ke chart XAUUSD (cek Ctrl+I untuk memastikan terpasang).")
+                    if inst.get("ex5_copied"):
+                        print_terminal("   1. Di MT5 tekan Ctrl+N (Navigator) -> klik kanan Indicators -> Refresh -> drag 'XAUUSD_ZoneOverlay' ke chart XAUUSD (cek Ctrl+I untuk memastikan terpasang).")
+                        print_terminal("   2. Compile di MetaEditor (F4 -> F7) opsional karena file .ex5 sudah ikut disalin.")
+                    else:
+                        print_terminal("   1. Tekan F4 di MT5 (buka MetaEditor) -> buka Indicators\\XAUUSD_ZoneOverlay.mq5 -> tekan F7 (Compile).")
+                        print_terminal("   2. Di MT5 tekan Ctrl+N (Navigator) -> Indicators -> drag 'XAUUSD_ZoneOverlay' ke chart XAUUSD (cek Ctrl+I untuk memastikan terpasang).")
                 else:
                     print_terminal(f"\n[⚠️ GAGAL]: {inst.get('reason')}")
             except Exception as e_ov_i:

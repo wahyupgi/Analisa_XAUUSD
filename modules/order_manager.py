@@ -25,7 +25,6 @@ from modules.execution_state import (
     REASON_NEWS_BLACKOUT,
     REASON_ZONE_EXPIRED,
     REASON_ZONE_INVALIDATED,
-    REASON_ZONE_LOW_SCORE,
     REASON_ZONE_MITIGATED,
     REASON_ZONE_TOO_FAR,
     STATE_BLOCKED,
@@ -143,7 +142,7 @@ class PendingOrderManager:
         zones_by_id: Dict[str, Dict[str, Any]] = {}
         active_live_zones: List[Dict[str, Any]] = []
         seen_live_ids = set()
-        for z in (sc.get("active_zones") or []) + (sc.get("radar_zones") or []):
+        for z in (sc.get("active_zones") or []) + (sc.get("radar_zones") or []) + (sc.get("far_reference_zones") or []):
             if isinstance(z, dict):
                 zid_k = str(z.get("zone_id") or "").strip()
                 if zid_k:
@@ -290,8 +289,6 @@ class PendingOrderManager:
                         REASON_ZONE_INVALIDATED,
                         REASON_ZONE_EXPIRED,
                         REASON_ZONE_MITIGATED,
-                        REASON_ZONE_TOO_FAR,
-                        REASON_ZONE_LOW_SCORE,
                     ):
                         cancel_code = z_code
                         cancel_reason = z_msg

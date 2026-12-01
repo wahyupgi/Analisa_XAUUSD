@@ -3386,6 +3386,18 @@ class UnifiedMonitor:
                         from modules.utils import _catat_error
                         _catat_error("unified_monitor_zone_tracker", tracker_exc)
 
+        if isinstance(shared_snap, dict) and shared_snap.get("live") is True and not tick_only:
+            try:
+                from modules.mt5_chart_overlay import export_mt5_chart_overlay
+                export_mt5_chart_overlay(
+                    scan_result=(smc_res or {}).get("scan_result") if isinstance(smc_res, dict) else None,
+                    decision=(smc_res or {}).get("decision") if isinstance(smc_res, dict) else None,
+                    snr_result=snr_res if isinstance(snr_res, dict) else None,
+                    symbol=self.symbol,
+                )
+            except Exception:
+                pass
+
         snap_status = str((shared_snap or {}).get("snapshot_status") or "").upper()
         conn_status = str((shared_snap or {}).get("connection_status") or "").upper()
         current_connection = (

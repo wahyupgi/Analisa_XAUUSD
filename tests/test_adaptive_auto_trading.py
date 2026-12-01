@@ -51,6 +51,9 @@ from modules.execution_state import (
     REASON_RR_BELOW_MINIMUM,
     REASON_SPREAD_TOO_HIGH,
     REASON_STALE_NEWS_DATA,
+    REASON_ZONE_INVALIDATED,
+    REASON_ZONE_MITIGATED,
+    REASON_ZONE_TOO_FAR,
     STATE_BLOCKED,
     STATE_ENTRY_READY,
     STATE_INVALIDATED,
@@ -68,7 +71,7 @@ from modules.risk_manager import (
     validate_sl_tp_and_rr,
 )
 from modules.trade_validator import validate_trade_candidate
-from modules.zone_scanner import Zone
+from modules.zone_scanner import Zone, detect_fvgs, detect_order_blocks, score_zone
 
 
 # =============================================================================
@@ -2216,6 +2219,187 @@ class TestAdaptiveAutoTrading40Scenarios(unittest.TestCase):
         cyc_74 = mon_74.run_once(snapshot=s74_2, scan_result=sc74_2, decision=d74_2, news_override=self.news_ok)
         self.assertIsNone(cyc_74["execution_outcome"])
         self.assertEqual(len(mt5_74.positions), 1)  # Tetap 1 posisi (0.01 lot) saja!
+
+    def test_supply_ob_survives_fvg_full_mitigation_until_broken(self):
+        """
+        Saat harga naik menuju Supply OB dan mengisi 100% Bearish FVG di bawahnya (FULLY_MITIGATED)
+        tanpa close menembus batas atas OB (`ob_hi`), OB harus tetap valid (`ok_list`) dengan
+        `fvg_quality == 12.0` (< 14.0 PARTIALLY_MITIGATED, > 0.0 NONE).
+        Begitu ada candle close > `ob_hi`, OB wajib pindah ke `bad_list` (INVALIDATED / is_broken=True).
+        """
+        # Bangun histori M5: downtrend ringan -> swing low -> rally membentuk Supply OB ->
+        # impuls turun tajam (Bearish FVG + BOS) -> rally kembali mengisi FVG penuh & menyentuh tepi bawah OB tanpa close > ob_hi.
+        rows = []
+        px = 3625.0
+        for i in range(18):
+            step = -0.2 if (i % 3 != 2) else 0.1
+            o = px
+            c = round(px + step, 2)
+            rows.append((o, round(max(o, c) + 0.4, 2), round(min(o, c) - 0.4, 2), c))
+            px = c
+
+        # Index 18: origin swing / pullback start (~3623.0)
+        # Index 19: bullish candle 1
+        # Index 20: OB candle (bullish, highest high): ob_lo=3625.2, ob_hi=3627.2 (lebar 2.0 USD)
+        rows.extend([
+            (3623.2, 3623.5, 3622.5, 3623.0),             # idx 18: origin
+            (3623.0, 3625.4, 3622.9, 3625.2),             # idx 19: bullish
+            (3625.2, 3627.2, 3625.0, 3626.8),             # idx 20: OB candle (bullish): ob_lo=3625.0, ob_hi=3627.2
+            # Impuls turun tajam menciptakan Bearish FVG (c1 low=3624.5 vs c3 high=3621.2) & BOS menembus 3622.5
+            (3626.8, 3627.0, 3624.5, 3624.6),             # idx 21: c1 (low=3624.5)
+            (3624.6, 3624.7, 3620.0, 3620.3),             # idx 22: c2 impuls kuat
+            (3620.3, 3621.2, 3618.5, 3619.0),             # idx 23: c3 / BOS (high=3621.2 < c1 low=3624.5 -> Bearish FVG 3621.2..3624.5)
+            (3619.0, 3619.5, 3617.5, 3618.0),             # idx 24: lanjutan impuls
+        ])
+        # Retrace naik mengisi 100% Bearish FVG (high >= 3624.5) & menyentuh tepi bawah OB (3625.4) tanpa close > 3627.2
+        rows_retrace = rows + [
+            (3618.0, 3620.8, 3617.8, 3620.5),
+            (3620.5, 3625.4, 3620.3, 3624.8),             # high 3625.4 >= 3624.5 (FVG FULLY_MITIGATED) & < ob_hi 3627.2
+        ]
+        idx = pd.date_range("2026-12-01 01:00:00", periods=len(rows_retrace), freq="5min")
+        df_ret = tambah_indikator(pd.DataFrame(rows_retrace, columns=["Open", "High", "Low", "Close"], index=idx))
+        df_ret["Volume"] = 150
+
+        fvgs = detect_fvgs(df_ret)
+        bear_fvgs = [f for f in fvgs if f["type"] == "BEARISH_FVG"]
+        self.assertTrue(any(f["status"] == "FULLY_MITIGATED" for f in bear_fvgs))
+
+        # Konstruksi event BOS deterministik menunjuk OB candle bullish (index = 20) & candle BOS (index = 23)
+        ob_idx = 20
+        bos_idx = 23
+        events = [{
+            "k": bos_idx,
+            "arah": "bear",
+            "tipe": "BOS",
+            "level": 3622.5,
+            "origin_idx": 18,
+            "origin_valid": True,
+            "swing_idx": 18,
+        }]
+        ok_zones, bad_zones = detect_order_blocks(df_ret, events, fvgs, [], "M5")
+        self.assertEqual(len(ok_zones), 1, f"OB seharusnya tetap valid saat FVG terisi penuh; bad={[z.rejection_reason for z in bad_zones]}")
+        z_ob = ok_zones[0]
+        self.assertTrue(z_ob.is_valid)
+        self.assertFalse(z_ob.is_broken)
+        self.assertIsNotNone(z_ob.fvg_confirmation)
+        self.assertEqual(z_ob.fvg_confirmation["status"], "FULLY_MITIGATED")
+
+        scored = score_zone(z_ob, htf_bias="BEARISH")
+        self.assertEqual(scored.score_breakdown["fvg_quality"], 12.0)
+        self.assertGreater(scored.score_breakdown["fvg_quality"], 0.0)
+        self.assertLess(scored.score_breakdown["fvg_quality"], 14.0)
+
+        # Sekarang tambahkan candle close di atas ob_hi (3627.8) -> wajib INVALIDATED di bad_list!
+        rows_broken = rows_retrace + [
+            (3624.1, 3628.8, 3624.0, 3628.5),
+        ]
+        idx_b = pd.date_range("2026-12-01 01:00:00", periods=len(rows_broken), freq="5min")
+        df_brk = tambah_indikator(pd.DataFrame(rows_broken, columns=["Open", "High", "Low", "Close"], index=idx_b))
+        df_brk["Volume"] = 150
+        fvgs_b = detect_fvgs(df_brk)
+        ok_b, bad_b = detect_order_blocks(df_brk, events, fvgs_b, [], "M5")
+        self.assertEqual(len(ok_b), 0)
+        self.assertEqual(len(bad_b), 1)
+        self.assertTrue(bad_b[0].is_broken)
+        self.assertEqual(bad_b[0].freshness, "INVALIDATED")
+
+    def test_pending_order_kept_on_score_dip_and_far_ref_but_cancelled_on_real_invalidation(self):
+        """
+        Pending limit aktif milik scanner:
+        1. TIDAK dibatalkan hanya karena score zona turun di bawah 70 (misal 66.0 / TESTED_1X) saat harga mendekat,
+           atau karena zona masuk `far_reference_zones` pada jarak 31 USD (masih di bawah hysteresis 43 USD).
+        2. WAJIB dibatalkan ketika zona benar-benar broken (`ZONE_INVALIDATED`), over-mitigated (`ZONE_MITIGATED`),
+           atau jarak melewati `PENDING_MAX_DISTANCE_USD + PENDING_CANCEL_HYSTERESIS_USD` (`ZONE_TOO_FAR`).
+        """
+        cfg_p = dict(self.cfg, PENDING_MAX_DISTANCE_USD=40.0, PENDING_CANCEL_HYSTERESIS_USD=3.0)
+
+        def _setup_active_sell_limit(bid_px: float, ask_px: float):
+            mt5_p, sm_p, _, eng_p = self._new_env(bid=bid_px, ask=ask_px)
+            ord_mgr_p = PendingOrderManager(exec_engine=eng_p, state_mgr=sm_p, cfg=cfg_p)
+            zone_p = _make_supply_zone(score=79.4, grade="A", timeframe="M5", lo=3619.71, hi=3627.67)
+            zone_p.zone_id = "ZONE_M5_SUPPLY_1796087400"
+            zone_p.sl_recommended = 3628.27
+            zone_p.tp1_recommended = 3612.69
+            sid_p = make_setup_id(zone_p.zone_id, "SELL", symbol="XAUUSDc")
+            res_p = mt5_p.order_send({
+                "action": mt5_p.TRADE_ACTION_PENDING,
+                "symbol": "XAUUSDc",
+                "volume": 0.01,
+                "type": mt5_p.ORDER_TYPE_SELL_LIMIT,
+                "price": 3623.69,
+                "sl": 3628.27,
+                "tp": 3612.69,
+                "magic": SCANNER_MAGIC_NUMBER,
+                "comment": f"SMC_EP_{sid_p[-16:]}",
+            })
+            tkt_p = res_p.order
+            sm_p.update_setup_state(
+                sid_p,
+                STATE_ORDER_PLACED,
+                zone_id=zone_p.zone_id,
+                direction="SELL",
+                entry_mode="EARLY_PENDING",
+                sub_mode="CONFLICT_MIDZONE_LIMIT",
+                order_ticket=tkt_p,
+                planned_entry=3623.69,
+                sl=3628.27,
+                tp=3612.69,
+                extra={"order_placed_epoch": time.time()},
+            )
+            return mt5_p, ord_mgr_p, zone_p, tkt_p
+
+        # 1a) Score turun ke 66.0 & TESTED_1X saat harga mendekati entry (3621.50), zona belum broken -> KEEP!
+        mt5_1, om_1, z_1, tkt_1 = _setup_active_sell_limit(3621.40, 3621.60)
+        z_dip = _make_supply_zone(score=66.0, grade="C", timeframe="M5", lo=3619.71, hi=3627.67, freshness="TESTED_1X", touch_count=1)
+        z_dip.zone_id = z_1.zone_id
+        snap_1, scan_1, _ = _make_snapshot_and_scan(z_dip, self.df_m5_rej, bid=3621.40, ask=3621.60)
+        res_1 = om_1.audit_and_manage_pending_orders(snapshot=snap_1, scan_result=scan_1, news_override=self.news_ok, symbol="XAUUSDc")
+        self.assertEqual(len(res_1["cancelled"]), 0)
+        self.assertEqual([o.ticket for o in mt5_1.orders_get()], [tkt_1])
+
+        # 1b) Zona berada di `far_reference_zones` pada jarak 31 USD (> M5 radar_pt 30.0, namun <= 43.0 USD) -> KEEP!
+        mt5_2, om_2, z_2, tkt_2 = _setup_active_sell_limit(3592.60, 3592.80)
+        z_far_ref = _make_supply_zone(score=79.4, grade="A", timeframe="M5", lo=3619.71, hi=3627.67)
+        z_far_ref.zone_id = z_2.zone_id
+        snap_2, scan_2, _ = _make_snapshot_and_scan(z_far_ref, self.df_m5_rej, bid=3592.60, ask=3592.80)
+        far_dict = z_far_ref.to_dict()
+        far_dict["zone_relevance"] = "FAR_REFERENCE"
+        scan_2["active_zones"] = []
+        scan_2["radar_zones"] = []
+        scan_2["far_reference_zones"] = [far_dict]
+        res_2 = om_2.audit_and_manage_pending_orders(snapshot=snap_2, scan_result=scan_2, news_override=self.news_ok, symbol="XAUUSDc")
+        self.assertEqual(len(res_2["cancelled"]), 0)
+        self.assertEqual([o.ticket for o in mt5_2.orders_get()], [tkt_2])
+
+        # 2a) Zona menjadi structurally broken (`INVALIDATED`) -> CANCEL dengan REASON_ZONE_INVALIDATED!
+        mt5_3, om_3, z_3, _ = _setup_active_sell_limit(3621.40, 3621.60)
+        z_brk = _make_supply_zone(score=0.0, timeframe="M5", lo=3619.71, hi=3627.67, is_valid=False, freshness="INVALIDATED")
+        z_brk.zone_id = z_3.zone_id
+        snap_3, scan_3, _ = _make_snapshot_and_scan(z_brk, self.df_m5_rej, bid=3621.40, ask=3621.60)
+        res_3 = om_3.audit_and_manage_pending_orders(snapshot=snap_3, scan_result=scan_3, news_override=self.news_ok, symbol="XAUUSDc")
+        self.assertEqual(len(res_3["cancelled"]), 1)
+        self.assertEqual(res_3["cancelled"][0]["reason_code"], REASON_ZONE_INVALIDATED)
+        self.assertEqual(len(mt5_3.orders_get()), 0)
+
+        # 2b) Zona over-mitigated (`MITIGATED`, touch_count=3) -> CANCEL dengan REASON_ZONE_MITIGATED!
+        mt5_4, om_4, z_4, _ = _setup_active_sell_limit(3621.40, 3621.60)
+        z_mit = _make_supply_zone(score=55.0, timeframe="M5", lo=3619.71, hi=3627.67, is_valid=True, freshness="MITIGATED", touch_count=3)
+        z_mit.zone_id = z_4.zone_id
+        snap_4, scan_4, _ = _make_snapshot_and_scan(z_mit, self.df_m5_rej, bid=3621.40, ask=3621.60)
+        res_4 = om_4.audit_and_manage_pending_orders(snapshot=snap_4, scan_result=scan_4, news_override=self.news_ok, symbol="XAUUSDc")
+        self.assertEqual(len(res_4["cancelled"]), 1)
+        self.assertEqual(res_4["cancelled"][0]["reason_code"], REASON_ZONE_MITIGATED)
+        self.assertEqual(len(mt5_4.orders_get()), 0)
+
+        # 2c) Harga live melewati batas hysteresis (44 USD > 40 + 3 = 43 USD) -> CANCEL dengan REASON_ZONE_TOO_FAR!
+        mt5_5, om_5, z_5, _ = _setup_active_sell_limit(3579.60, 3579.80)
+        z_ok5 = _make_supply_zone(score=79.4, timeframe="M5", lo=3619.71, hi=3627.67)
+        z_ok5.zone_id = z_5.zone_id
+        snap_5, scan_5, _ = _make_snapshot_and_scan(z_ok5, self.df_m5_rej, bid=3579.60, ask=3579.80)
+        res_5 = om_5.audit_and_manage_pending_orders(snapshot=snap_5, scan_result=scan_5, news_override=self.news_ok, symbol="XAUUSDc")
+        self.assertEqual(len(res_5["cancelled"]), 1)
+        self.assertEqual(res_5["cancelled"][0]["reason_code"], REASON_ZONE_TOO_FAR)
+        self.assertEqual(len(mt5_5.orders_get()), 0)
 
 
 if __name__ == "__main__":

@@ -577,6 +577,54 @@ def main():
             tampilkan_rekap()
             continue
 
+        if cmd in ("chart", "overlay", "chart status", "mt5 chart"):
+            try:
+                from modules.mt5_chart_overlay import get_overlay_status_text
+                print_terminal("\n" + get_overlay_status_text())
+            except Exception as e_ov:
+                print_terminal(f"Gagal memeriksa status MT5 Chart Overlay: {e_ov}")
+            continue
+
+        if cmd in ("chart install", "overlay install", "install chart", "install overlay"):
+            try:
+                from modules.mt5_chart_overlay import export_mt5_chart_overlay, install_mql5_indicator
+                inst = install_mql5_indicator()
+                if inst.get("ok"):
+                    print_terminal("\n[✅ BERHASIL]: Indikator XAUUSD_ZoneOverlay.mq5 disalin ke MT5:")
+                    print_terminal(f"   Tujuan : {inst.get('dst_path')}")
+                    try:
+                        snap_ov = create_market_snapshot()
+                        scan_ov = scan_xauusd_zones(snapshot=snap_ov)
+                        dec_ov = evaluate_trade_decision(snapshot=snap_ov, scan_result=scan_ov)
+                        snr_ov = None
+                        try:
+                            s_res_ov, s_dec_ov, _ = _m_snr.scan_snr(snapshot=snap_ov, live=False, detailed=False)
+                            snr_ov = {"scan_result": s_res_ov, "decision": s_dec_ov}
+                        except Exception:
+                            snr_ov = None
+                        exp_ov = export_mt5_chart_overlay(
+                            scan_result=scan_ov, decision=dec_ov, snr_result=snr_ov,
+                            symbol=SYMBOL, force=True,
+                        )
+                        if exp_ov.get("ok"):
+                            cnt_ov = exp_ov.get("counts") or {}
+                            print_terminal(
+                                f"   Overlay TSV diekspor: SMC={cnt_ov.get('smc', 0)} | "
+                                f"SNR={cnt_ov.get('snr', 0)} | FVG={cnt_ov.get('fvg', 0)}"
+                            )
+                            for wp in (exp_ov.get("written_paths") or []):
+                                print_terminal(f"   File TSV : {wp}")
+                    except Exception as e_ov_exp:
+                        print_terminal(f"   [INFO]: Ekspor awal zona tertunda ({e_ov_exp}) — jalankan 'scan' / 'scan all'.")
+                    print_terminal("   Langkah berikutnya di MT5:")
+                    print_terminal("   1. Tekan F4 di MT5 (buka MetaEditor) -> buka Indicators\\XAUUSD_ZoneOverlay.mq5 -> tekan F7 (Compile).")
+                    print_terminal("   2. Di MT5 tekan Ctrl+N (Navigator) -> Indicators -> drag 'XAUUSD_ZoneOverlay' ke chart XAUUSD (cek Ctrl+I untuk memastikan terpasang).")
+                else:
+                    print_terminal(f"\n[⚠️ GAGAL]: {inst.get('reason')}")
+            except Exception as e_ov_i:
+                print_terminal(f"Gagal memasang indikator MT5 Chart Overlay: {e_ov_i}")
+            continue
+
         if cmd in ("scan all detail", "scan gabungan detail", "scan unified detail", "scanner gabungan detail", "scanner unified detail"):
             try:
                 cyc_u_det = _m_unified.run_unified_scan(symbol=SYMBOL, detailed=True)
@@ -595,7 +643,12 @@ def main():
 
         if cmd in ("scan snr detail", "scanner snr detail", "snr detail", "scan snd detail", "scanner snd detail", "snd detail"):
             try:
-                _, _, txt_snr_det = _m_snr.scan_snr_detail()
+                res_snr_d, dec_snr_d, txt_snr_det = _m_snr.scan_snr_detail()
+                try:
+                    from modules.mt5_chart_overlay import export_mt5_chart_overlay
+                    export_mt5_chart_overlay(snr_result={"scan_result": res_snr_d, "decision": dec_snr_d}, symbol=SYMBOL)
+                except Exception:
+                    pass
                 print_terminal("\n" + txt_snr_det)
             except Exception as e_snr_d:
                 print_terminal(f"Gagal menjalankan SNR Scanner Detail: {e_snr_d}")
@@ -603,7 +656,12 @@ def main():
 
         if cmd in ("scan snr", "scanner snr", "snr", "scan snd", "scanner snd", "snd"):
             try:
-                _, _, txt_snr = _m_snr.scan_snr(detailed=False)
+                res_snr, dec_snr, txt_snr = _m_snr.scan_snr(detailed=False)
+                try:
+                    from modules.mt5_chart_overlay import export_mt5_chart_overlay
+                    export_mt5_chart_overlay(snr_result={"scan_result": res_snr, "decision": dec_snr}, symbol=SYMBOL)
+                except Exception:
+                    pass
                 print_terminal("\n" + txt_snr)
             except Exception as e_snr:
                 print_terminal(f"Gagal menjalankan SNR Scanner: {e_snr}")
@@ -614,6 +672,11 @@ def main():
                 snap = create_market_snapshot()
                 hasil_scan = scan_xauusd_zones(snapshot=snap)
                 dec = evaluate_trade_decision(snapshot=snap, scan_result=hasil_scan)
+                try:
+                    from modules.mt5_chart_overlay import export_mt5_chart_overlay
+                    export_mt5_chart_overlay(scan_result=hasil_scan, decision=dec, symbol=SYMBOL)
+                except Exception:
+                    pass
                 print_terminal("\n" + format_scan_presentation(hasil_scan, dec, detailed=True))
             except Exception as e_sc:
                 print_terminal(f"Gagal menjalankan Zone Scanner Detail: {e_sc}")
@@ -624,6 +687,11 @@ def main():
                 snap = create_market_snapshot()
                 hasil_scan = scan_xauusd_zones(snapshot=snap)
                 dec = evaluate_trade_decision(snapshot=snap, scan_result=hasil_scan)
+                try:
+                    from modules.mt5_chart_overlay import export_mt5_chart_overlay
+                    export_mt5_chart_overlay(scan_result=hasil_scan, decision=dec, symbol=SYMBOL)
+                except Exception:
+                    pass
                 print_terminal("\n" + format_scan_presentation(hasil_scan, dec, detailed=False))
             except Exception as e_sc:
                 print_terminal(f"Gagal menjalankan Zone Scanner: {e_sc}")

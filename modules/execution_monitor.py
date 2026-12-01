@@ -335,6 +335,14 @@ class AutoExecutionMonitor:
                     self._last_structure_refresh_mono = now_mono
                     if cur_m5_bucket is not None:
                         self._last_m5_bucket = cur_m5_bucket
+                    try:
+                        from modules.mt5_chart_overlay import export_mt5_chart_overlay
+                        export_mt5_chart_overlay(
+                            scan_result=eff_scan, decision=eff_dec, snr_result=eff_snr,
+                            symbol=self.symbol, mt5_api=self.mt5,
+                        )
+                    except Exception:
+                        pass
                 else:
                     # Update harga live pada snapshot cached tanpa memanggil ulang copy_rates berat
                     eff_snap = dict(self._cached_snapshot)

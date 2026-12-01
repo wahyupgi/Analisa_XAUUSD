@@ -409,7 +409,7 @@ def detect_order_blocks(df, events, fvgs, sweeps, timeframe, max_events: int = 2
     Acuan leg adalah origin_idx (swing lawan = asal impuls); swing_idx (level yang ditembus) TIDAK dipakai
     sebagai pengganti. Hard validation (semua wajib): origin teridentifikasi, candle lawan ada, BOS dekat
     (impuls langsung), BOS tegas (close melewati level >= 0.08 ATR), displacement >= 1.2 ATR,
-    ada candle impuls dengan body >= 0.5 ATR, FVG searah yang relevan & belum terisi penuh,
+    ada candle impuls dengan body >= 0.5 ATR, FVG searah yang relevan pada impuls OB,
     belum invalid (close menembus OB), sentuhan <= 2, lebar zona wajar.
     Return: (valid_zones, rejected_zones) -- keduanya lengkap dengan audit alasan.
     """
@@ -472,24 +472,27 @@ def detect_order_blocks(df, events, fvgs, sweeps, timeframe, max_events: int = 2
         if max_body < MIN_IMPULSE_BODY_ATR:
             reasons.append(f"Tidak ada candle impuls searah bertubuh kuat (max body {max_body:.2f} ATR)")
 
-        # FVG konfirmasi: searah, terbentuk pada leg impuls setelah OB, belum terisi penuh, relevan harga dengan OB, candle c3 sudah close
+        # FVG konfirmasi: searah, terbentuk pada leg impuls setelah OB, relevan harga dengan OB, candle c3 sudah close.
+        # Catatan: FVG yang menjadi FULLY_MITIGATED saat harga retrace menuju OB tetap diterima selama OB belum invalid,
+        # dengan prioritas peringkat: UNTOUCHED > PARTIALLY_MITIGATED > FULLY_MITIGATED.
         want = "BULLISH_FVG" if bull else "BEARISH_FVG"
         best = None
         j_fvg_end = min(len(df) - 2, k + 4)
         for f in fvgs:
-            if f["type"] != want or f["status"] == "FULLY_MITIGATED" or not (ob_idx + 1 <= f["idx"] <= j_fvg_end):
+            if f["type"] != want or not (ob_idx + 1 <= f["idx"] <= j_fvg_end):
                 continue
             if (bull and f["price_high"] < ob_lo) or ((not bull) and f["price_low"] > ob_hi):
                 continue
             overlap = min(ob_hi, f["price_high"]) - max(ob_lo, f["price_low"])
             if overlap < -max(FVG_ADJACENT_TOL_ATR * a, 2.5 * a):
                 continue
-            rank = (f["status"] == "UNTOUCHED", f["size_atr"])
+            st_rank = 2 if f["status"] == "UNTOUCHED" else (1 if f["status"] == "PARTIALLY_MITIGATED" else 0)
+            rank = (st_rank, f["size_atr"])
             if best is None or rank > best[0]:
                 best = (rank, f)
         fvg = best[1] if best else None
         if fvg is None:
-            reasons.append("Tidak ada FVG searah yang relevan/belum terisi penuh pada impuls OB")
+            reasons.append("Tidak ada FVG searah yang relevan pada impuls OB")
 
         # Sentuhan & invalidasi (candle CLOSE pada timeframe asal; invalidasi dicek pasca-OB, sentuhan pasca-BOS)
         touches, invalid = 0, False
@@ -646,7 +649,7 @@ def score_zone(
       1. Higher Timeframe Alignment (HTF Context) : 10 poin (H4=4.0, H1=3.0, M30=3.0; Netral=0.5x, Berlawanan=0.0)
       2. Market Structure Alignment (Struktur BOS): 25 poin (BOS=17 base, CHoCH=13 base, TF factor, strength_atr)
       3. Zone Strength (Displacement & Body)      : 20 poin (>=2.5: 20, >=2.0: 16, >=1.2: 12)
-      4. FVG Quality (Konfirmasi Imbalance)       : 20 poin (UNTOUCHED: 20, PARTIALLY_MITIGATED: 14, NONE: 0)
+      4. FVG Quality (Konfirmasi Imbalance)       : 20 poin (UNTOUCHED: 20, PARTIALLY_MITIGATED: 14, FULLY_MITIGATED: 12, NONE: 0)
       5. Freshness (Status Pengujian Zona)       : 15 poin (FRESH: 15, TESTED_1X: 8, TESTED_2X: 3, MITIGATED/INVALID: 0)
       6. Liquidity Context (Sweep Likuiditas)     : 10 poin (CONFIRMED_SWEEP: 10, NONE: 0)
       7. Proximity (Jarak & Pendekatan Harga)     : Dicatat transparan pada score_breakdown & prioritas.
@@ -736,7 +739,7 @@ def score_zone(
 
     # C. FVG Quality - max 20.0
     st = (zone.fvg_confirmation or {}).get("status")
-    p_fvg = 20.0 if st == "UNTOUCHED" else 14.0 if st == "PARTIALLY_MITIGATED" else 0.0
+    p_fvg = 20.0 if st == "UNTOUCHED" else 14.0 if st == "PARTIALLY_MITIGATED" else 12.0 if st == "FULLY_MITIGATED" else 0.0
 
     # D. Freshness - max 15.0
     p_fresh = {"FRESH": 15.0, "TESTED_1X": 8.0, "TESTED_2X": 3.0}.get(zone.freshness, 0.0)

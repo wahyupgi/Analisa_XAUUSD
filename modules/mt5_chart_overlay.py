@@ -1,0 +1,588 @@
+# -*- coding: utf-8 -*-
+"""
+modules/mt5_chart_overlay.py
+Read-Only MT5 Chart Overlay Exporter & MQL5 Indicator Helper:
+- Mengekspor zona SMC (Supply/Demand + FVG), zona SNR (Support/Resistance), dan Trade Plan aktif
+  ke file TSV (`xauusd_zones_overlay.tsv`) pada folder `MQL5/Files` & `Common/Files` MT5.
+- 100% read-only: tidak pernah memodifikasi logika scanner, scoring, validator, risiko, atau order.
+- Fail-silent pada hook monitor agar tidak mengganggu proses scanning/eksekusi bila disk/MT5 sibuk.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import shutil
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from modules.config import SYMBOL
+from modules.mt5_conn import MT5_IPC_LOCK
+from modules.utils import format_wib_timestamp
+
+_HEADER_COLS = (
+    "KIND\tID\tSOURCE\tTF\tTYPE\tLOW\tHIGH\tMID\tSTART_TS\tSCORE\tGRADE\tFRESHNESS\tSTATUS\tLABEL"
+)
+_INVALID_MARKERS = frozenset({"INVALIDATED", "BROKEN", "REJECTED", "EXPIRED", "MITIGATED"})
+
+_WRITE_LOCK = threading.Lock()
+_LAST_EXPORT_CACHE: Dict[str, Tuple[str, float]] = {}
+_LAST_COUNTS_CACHE: Dict[str, Any] = {
+    "updated_at": "-",
+    "paths": [],
+    "counts": {"smc": 0, "snr": 0, "fvg": 0, "plan": 0},
+}
+
+
+def _env_bool(name: str, default: bool = True) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _overlay_filename(filename: Optional[str] = None) -> str:
+    val = str(filename or os.getenv("MT5_OVERLAY_FILENAME") or "xauusd_zones_overlay.tsv").strip()
+    return val or "xauusd_zones_overlay.tsv"
+
+
+def _sanitize_tsv(val: Any) -> str:
+    return str(val if val is not None else "").replace("\t", " ").replace("\r", " ").replace("\n", " ").strip()
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None:
+            return default
+        f = float(val)
+        return f if (f == f and abs(f) != float("inf")) else default
+    except Exception:
+        return default
+
+
+def _to_dict(obj: Any) -> Optional[Dict[str, Any]]:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj
+    if hasattr(obj, "to_dict") and callable(obj.to_dict):
+        try:
+            d = obj.to_dict()
+            return d if isinstance(d, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _to_mt5_epoch(val: Any) -> int:
+    """
+    Konversi timestamp zona (pd.Timestamp / datetime / epoch / ISO string) menjadi epoch detik MT5 (UTC).
+    Catatan: Index DataFrame repo dibuat via `pd.to_datetime(rates['time'], unit='s')` (tz-naive UTC),
+    sehingga datetime/Timestamp tz-naive WAJIB diperlakukan sebagai UTC, bukan waktu lokal OS.
+    """
+    if val is None or val == "":
+        return 0
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        v = float(val)
+        if v <= 0 or v != v:
+            return 0
+        # Jika milidetik (> tahun 2100 dalam detik)
+        if v > 4_102_444_800:
+            v = v / 1000.0
+        return int(v)
+    try:
+        # pd.Timestamp atau datetime
+        if hasattr(val, "tzinfo"):
+            dt = val.to_pydatetime() if hasattr(val, "to_pydatetime") else val
+            if getattr(dt, "tzinfo", None) is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            ep = int(dt.timestamp())
+            return ep if ep > 0 else 0
+    except Exception:
+        pass
+    try:
+        import pandas as pd  # local import agar ringan saat startup
+
+        ts = pd.to_datetime(val, errors="coerce")
+        if ts is None or pd.isna(ts):
+            return 0
+        if getattr(ts, "tzinfo", None) is None:
+            ts = ts.tz_localize("UTC")
+        else:
+            ts = ts.tz_convert("UTC")
+        ep = int(ts.timestamp())
+        return ep if ep > 0 else 0
+    except Exception:
+        return 0
+
+
+def _is_mock_mt5(mt5_api: Any) -> bool:
+    if mt5_api is None:
+        return False
+    cls_name = type(mt5_api).__name__
+    if "Mock" in cls_name:
+        return True
+    return not callable(getattr(mt5_api, "terminal_info", None))
+
+
+def _query_terminal_info(mt5_api: Any = None) -> Any:
+    if mt5_api is not None:
+        if _is_mock_mt5(mt5_api):
+            return None
+        try:
+            return mt5_api.terminal_info()
+        except Exception:
+            return None
+    try:
+        import MetaTrader5 as mt5
+
+        with MT5_IPC_LOCK:
+            return mt5.terminal_info()
+    except Exception:
+        return None
+
+
+def resolve_mt5_overlay_paths(
+    mt5_api: Any = None,
+    filename: Optional[str] = None,
+    extra_dirs: Optional[List[str]] = None,
+) -> List[str]:
+    """
+    Tentukan path file TSV overlay untuk MT5 (`MQL5/Files` & `Common/Files`).
+    Pada MockMT5 (unit test), tidak pernah menyentuh folder `%APPDATA%` MT5 live kecuali `extra_dirs` diberikan.
+    """
+    fname = _overlay_filename(filename)
+    candidates: List[str] = []
+
+    if extra_dirs:
+        for d in extra_dirs:
+            d_str = str(d or "").strip()
+            if d_str:
+                os.makedirs(d_str, exist_ok=True)
+                candidates.append(os.path.join(d_str, fname))
+
+    env_dir = str(os.getenv("MT5_OVERLAY_DIR") or "").strip()
+    if env_dir:
+        os.makedirs(env_dir, exist_ok=True)
+        candidates.append(os.path.join(env_dir, fname))
+
+    is_mock = _is_mock_mt5(mt5_api)
+    if not is_mock:
+        t_info = _query_terminal_info(mt5_api=mt5_api)
+        if t_info is not None:
+            data_path = str(getattr(t_info, "data_path", "") or "").strip()
+            if data_path and os.path.isdir(data_path) and os.path.isdir(os.path.join(data_path, "MQL5")):
+                mql_files = os.path.join(data_path, "MQL5", "Files")
+                os.makedirs(mql_files, exist_ok=True)
+                candidates.append(os.path.join(mql_files, fname))
+            common_path = str(getattr(t_info, "commondata_path", "") or "").strip()
+            if common_path and os.path.isdir(common_path):
+                common_files = os.path.join(common_path, "Files")
+                if os.path.isdir(common_files):
+                    candidates.append(os.path.join(common_files, fname))
+
+        appdata = str(os.environ.get("APPDATA") or "").strip()
+        if appdata:
+            fallback_common = os.path.join(appdata, "MetaQuotes", "Terminal", "Common", "Files")
+            if os.path.isdir(fallback_common):
+                candidates.append(os.path.join(fallback_common, fname))
+
+    seen = set()
+    unique_paths: List[str] = []
+    for p in candidates:
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm not in seen:
+            seen.add(norm)
+            unique_paths.append(os.path.abspath(p))
+    return unique_paths
+
+
+def _extract_meta(
+    scan_result: Optional[Dict[str, Any]],
+    decision: Optional[Dict[str, Any]],
+    snr_result: Optional[Dict[str, Any]],
+    symbol: str,
+) -> Tuple[str, str, float]:
+    sc = scan_result if isinstance(scan_result, dict) else {}
+    dec = decision if isinstance(decision, dict) else {}
+    snr_wrap = snr_result if isinstance(snr_result, dict) else {}
+    snr_sc = snr_wrap.get("scan_result") if isinstance(snr_wrap.get("scan_result"), dict) else snr_wrap
+
+    htf_ctx = sc.get("htf_context") if isinstance(sc.get("htf_context"), dict) else {}
+    h4 = str(htf_ctx.get("H4") or sc.get("htf_bias") or snr_sc.get("h4_bias") or "NETRAL").upper()
+    h1 = str(htf_ctx.get("H1") or sc.get("h1_structure") or snr_sc.get("h1_bias") or "NETRAL").upper()
+    px = _safe_float(
+        sc.get("current_price")
+        or dec.get("current_price")
+        or snr_sc.get("snapshot_price")
+        or snr_sc.get("price")
+        or snr_sc.get("last_price"),
+        0.0,
+    )
+    return h4, h1, px
+
+
+def _is_valid_smc_zone(zd: Dict[str, Any]) -> bool:
+    if zd.get("is_valid") is False or zd.get("is_broken") is True or zd.get("is_expired") is True:
+        return False
+    for k in ("status", "freshness", "lifecycle_status"):
+        if str(zd.get(k) or "").upper() in _INVALID_MARKERS:
+            return False
+    lo = _safe_float(zd.get("price_low", zd.get("low")), 0.0)
+    hi = _safe_float(zd.get("price_high", zd.get("high")), 0.0)
+    return lo > 0.0 and hi >= lo
+
+
+def _is_valid_snr_zone(zd: Dict[str, Any]) -> bool:
+    if zd.get("is_valid") is False or zd.get("is_broken") is True:
+        return False
+    for k in ("lifecycle_status", "status", "freshness"):
+        if str(zd.get(k) or "").upper() in _INVALID_MARKERS:
+            return False
+    lo = _safe_float(zd.get("low", zd.get("price_low")), 0.0)
+    hi = _safe_float(zd.get("high", zd.get("price_high")), 0.0)
+    return lo > 0.0 and hi >= lo
+
+
+def _format_row(
+    kind: str,
+    obj_id: str,
+    source: str,
+    tf: str,
+    z_type: str,
+    lo: float,
+    hi: float,
+    mid: float,
+    start_ts: int,
+    score: float,
+    grade: str,
+    freshness: str,
+    status: str,
+    label: str,
+) -> str:
+    return "\t".join([
+        _sanitize_tsv(kind),
+        _sanitize_tsv(obj_id),
+        _sanitize_tsv(source),
+        _sanitize_tsv(tf),
+        _sanitize_tsv(z_type),
+        f"{lo:.3f}",
+        f"{hi:.3f}",
+        f"{mid:.3f}",
+        str(int(start_ts)),
+        f"{score:.1f}",
+        _sanitize_tsv(grade or "-"),
+        _sanitize_tsv(freshness or "-"),
+        _sanitize_tsv(status or "-"),
+        _sanitize_tsv(label),
+    ])
+
+
+def build_overlay_rows_with_counts(
+    scan_result: Optional[Dict[str, Any]] = None,
+    decision: Optional[Dict[str, Any]] = None,
+    snr_result: Optional[Dict[str, Any]] = None,
+    symbol: str = SYMBOL,
+) -> Tuple[List[str], Dict[str, int]]:
+    """Susun baris TSV overlay 14 kolom beserta ringkasan jumlah objek tanpa mengubah input."""
+    sc = scan_result if isinstance(scan_result, dict) else {}
+    dec = decision if isinstance(decision, dict) else {}
+    snr_wrap = snr_result if isinstance(snr_result, dict) else {}
+
+    rows: List[str] = [_HEADER_COLS]
+    counts = {"smc": 0, "snr": 0, "fvg": 0, "plan": 0}
+
+    h4_bias, h1_bias, cur_px = _extract_meta(sc, dec, snr_wrap, symbol)
+    now_wib = format_wib_timestamp(default_now=True)
+    meta_label = f"{now_wib} | H4:{h4_bias} H1:{h1_bias} | Px:{cur_px:.2f}"
+    rows.append(
+        _format_row(
+            "META", symbol, "HYBRID", "-", "-", 0.0, 0.0, 0.0, int(time.time()),
+            0.0, "-", "-", "-", meta_label,
+        )
+    )
+
+    # 1. SMC Zones + FVG
+    smc_pool: List[Tuple[int, Dict[str, Any]]] = []
+    seen_smc = set()
+    for is_active_bucket, raw_list in ((1, sc.get("active_zones") or []), (0, sc.get("radar_zones") or [])):
+        for item in raw_list:
+            zd = _to_dict(item)
+            if not zd or not _is_valid_smc_zone(zd):
+                continue
+            zid = _sanitize_tsv(zd.get("zone_id") or "")
+            if not zid or zid in seen_smc:
+                continue
+            seen_smc.add(zid)
+            smc_pool.append((is_active_bucket, zd))
+
+    smc_pool.sort(key=lambda pair: (-pair[0], -_safe_float(pair[1].get("score"), 0.0)))
+    smc_pool = smc_pool[:20]
+
+    for is_active_bucket, zd in smc_pool:
+        zid = _sanitize_tsv(zd.get("zone_id") or "")
+        tf = _sanitize_tsv(zd.get("timeframe") or "-")
+        z_type = _sanitize_tsv(zd.get("zone_type") or zd.get("type") or "-").upper()
+        lo = _safe_float(zd.get("price_low", zd.get("low")), 0.0)
+        hi = _safe_float(zd.get("price_high", zd.get("high")), 0.0)
+        mid = _safe_float(zd.get("midpoint"), (lo + hi) / 2.0)
+        score = _safe_float(zd.get("score"), 0.0)
+        grade = _sanitize_tsv(zd.get("grade") or "-")
+        fresh = _sanitize_tsv(zd.get("freshness") or "FRESH").upper()
+        rel = _sanitize_tsv(zd.get("zone_relevance") or ("ACTIVE" if is_active_bucket else "RADAR")).upper()
+        status = "ACTIVE" if rel == "ACTIVE" else "RADAR"
+        start_ts = _to_mt5_epoch(zd.get("ob_candle_time")) or _to_mt5_epoch(zd.get("bos_candle_time"))
+        label = f"[SMC {tf}] {z_type} {score:.1f} ({grade}) {fresh}"
+        rows.append(_format_row("SMC_ZONE", zid, "SMC", tf, z_type, lo, hi, mid, start_ts, score, grade, fresh, status, label))
+        counts["smc"] += 1
+
+        fvg = zd.get("fvg_confirmation")
+        if isinstance(fvg, dict):
+            f_lo = _safe_float(fvg.get("price_low", fvg.get("low")), 0.0)
+            f_hi = _safe_float(fvg.get("price_high", fvg.get("high")), 0.0)
+            if f_lo > 0.0 and f_hi > f_lo:
+                f_type = _sanitize_tsv(fvg.get("type") or ("BULLISH_FVG" if z_type == "DEMAND" else "BEARISH_FVG")).upper()
+                f_st = _sanitize_tsv(fvg.get("status") or "UNTOUCHED").upper()
+                f_short = "BULL" if "BULL" in f_type else "BEAR"
+                f_st_short = "UNT" if f_st == "UNTOUCHED" else ("PART" if "PART" in f_st else "FULL")
+                f_ts = _to_mt5_epoch(fvg.get("time")) or start_ts
+                f_mid = (f_lo + f_hi) / 2.0
+                f_lbl = f"FVG {tf} {f_short} ({f_st_short})"
+                rows.append(_format_row("FVG", f"FVG_{zid}", "SMC", tf, f_type, f_lo, f_hi, f_mid, f_ts, score, grade, f_st, status, f_lbl))
+                counts["fvg"] += 1
+
+    # 2. SNR Zones
+    snr_sc = snr_wrap.get("scan_result") if isinstance(snr_wrap.get("scan_result"), dict) else snr_wrap
+    snr_raw_list: List[Dict[str, Any]] = []
+    for key in ("resistances", "supports", "active_zones", "zones"):
+        for item in (snr_sc.get(key) or []):
+            zd = _to_dict(item)
+            if zd:
+                snr_raw_list.append(zd)
+
+    snr_pool: List[Dict[str, Any]] = []
+    seen_snr = set()
+    for zd in snr_raw_list:
+        if not _is_valid_snr_zone(zd):
+            continue
+        zid = _sanitize_tsv(zd.get("zone_id") or "")
+        if not zid or zid in seen_snr:
+            continue
+        seen_snr.add(zid)
+        snr_pool.append(zd)
+
+    snr_pool.sort(key=lambda z: -_safe_float(z.get("score"), 0.0))
+    snr_pool = snr_pool[:20]
+
+    for zd in snr_pool:
+        zid = _sanitize_tsv(zd.get("zone_id") or "")
+        tf = _sanitize_tsv(zd.get("timeframe") or "H1").upper()
+        z_type_raw = _sanitize_tsv(zd.get("zone_type") or zd.get("type") or "").upper()
+        z_type = "RESISTANCE" if z_type_raw in ("RESISTANCE", "SUPPLY") else "SUPPORT"
+        short_t = "RES" if z_type == "RESISTANCE" else "SUP"
+        lo = _safe_float(zd.get("low", zd.get("price_low")), 0.0)
+        hi = _safe_float(zd.get("high", zd.get("price_high")), 0.0)
+        mid = _safe_float(zd.get("midpoint"), (lo + hi) / 2.0)
+        score = _safe_float(zd.get("score"), 0.0)
+        grade = _sanitize_tsv(zd.get("grade") or "-")
+        touches = int(_safe_float(zd.get("touch_count"), 0.0))
+        fresh = _sanitize_tsv(zd.get("freshness") or ("FRESH" if touches == 0 else f"TESTED_{touches}X")).upper()
+        status = _sanitize_tsv(zd.get("lifecycle_status") or zd.get("status") or "ACTIVE").upper()
+        start_ts = _to_mt5_epoch(zd.get("formation_time")) or _to_mt5_epoch(zd.get("confirmed_time"))
+        label = f"[SNR {tf}] {short_t} {score:.1f} ({grade}) {fresh}"
+        rows.append(_format_row("SNR_ZONE", zid, "SNR", tf, z_type, lo, hi, mid, start_ts, score, grade, fresh, status, label))
+        counts["snr"] += 1
+
+    # 3. Trade Plan Lines (jika tersedia & lengkap)
+    snr_dec = snr_wrap.get("decision") if isinstance(snr_wrap.get("decision"), dict) else {}
+    plan = None
+    for cand_plan in (dec.get("plan"), dec.get("best_trade_plan"), snr_dec.get("plan"), snr_dec.get("best_trade_plan")):
+        if isinstance(cand_plan, dict):
+            ent = _safe_float(cand_plan.get("entry", cand_plan.get("effective_entry")), 0.0)
+            sl_p = _safe_float(cand_plan.get("sl"), 0.0)
+            tp_p = _safe_float(cand_plan.get("tp1", cand_plan.get("tp")), 0.0)
+            if ent > 0.0 and sl_p > 0.0 and tp_p > 0.0:
+                plan = (cand_plan, ent, sl_p, tp_p)
+                break
+
+    if plan is not None:
+        plan_d, ent, sl_p, tp_p = plan
+        p_dir = _sanitize_tsv(plan_d.get("direction") or "PLAN").upper()
+        p_tf = _sanitize_tsv(plan_d.get("zone_timeframe") or plan_d.get("timeframe") or "-")
+        p_src = _sanitize_tsv(plan_d.get("source") or "HYBRID").upper()
+        p_id = _sanitize_tsv(plan_d.get("zone_id") or "ACTIVE_PLAN")
+        p_score = _safe_float(plan_d.get("zone_score") or plan_d.get("score"), 0.0)
+        p_grade = _sanitize_tsv(plan_d.get("zone_grade") or plan_d.get("grade") or "-")
+        rows.append(_format_row("PLAN_ENTRY", f"PLAN_ENTRY_{p_id}", p_src, p_tf, p_dir, ent, ent, ent, 0, p_score, p_grade, "-", "PLAN", f"PLAN {p_dir} ENTRY {ent:.2f}"))
+        rows.append(_format_row("PLAN_SL", f"PLAN_SL_{p_id}", p_src, p_tf, p_dir, sl_p, sl_p, sl_p, 0, p_score, p_grade, "-", "PLAN", f"PLAN {p_dir} SL {sl_p:.2f}"))
+        rows.append(_format_row("PLAN_TP", f"PLAN_TP_{p_id}", p_src, p_tf, p_dir, tp_p, tp_p, tp_p, 0, p_score, p_grade, "-", "PLAN", f"PLAN {p_dir} TP {tp_p:.2f}"))
+        counts["plan"] = 1
+
+    return rows, counts
+
+
+def build_overlay_rows(
+    scan_result: Optional[Dict[str, Any]] = None,
+    decision: Optional[Dict[str, Any]] = None,
+    snr_result: Optional[Dict[str, Any]] = None,
+    symbol: str = SYMBOL,
+) -> List[str]:
+    """Susun daftar baris TSV overlay 14 kolom dari hasil scan SMC + SNR tanpa mutasi input."""
+    rows, _ = build_overlay_rows_with_counts(
+        scan_result=scan_result,
+        decision=decision,
+        snr_result=snr_result,
+        symbol=symbol,
+    )
+    return rows
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+        os.replace(tmp_path, path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def export_mt5_chart_overlay(
+    scan_result: Optional[Dict[str, Any]] = None,
+    decision: Optional[Dict[str, Any]] = None,
+    snr_result: Optional[Dict[str, Any]] = None,
+    symbol: str = SYMBOL,
+    mt5_api: Any = None,
+    output_paths: Optional[List[str]] = None,
+    force: bool = False,
+    silent: bool = True,
+) -> Dict[str, Any]:
+    """
+    Ekspor overlay zona ke file TSV MT5 secara atomik & fail-silent.
+    Menghindari penulisan ulang ke disk bila konten zona tidak berubah (kecuali force=True atau >30s).
+    """
+    try:
+        if output_paths is None and not _env_bool("MT5_OVERLAY_ENABLED", True):
+            return {"ok": False, "disabled": True, "written_paths": [], "counts": {"smc": 0, "snr": 0, "fvg": 0, "plan": 0}}
+
+        targets = list(output_paths) if output_paths is not None else resolve_mt5_overlay_paths(mt5_api=mt5_api)
+        if not targets:
+            return {"ok": False, "written_paths": [], "counts": {"smc": 0, "snr": 0, "fvg": 0, "plan": 0}}
+
+        rows, counts = build_overlay_rows_with_counts(
+            scan_result=scan_result,
+            decision=decision,
+            snr_result=snr_result,
+            symbol=symbol,
+        )
+        payload = "\n".join(rows) + "\n"
+        # Abaikan baris META (index 1, berisi detik timestamp) saat mengecek perubahan konten
+        stable_body = "\n".join([rows[0]] + rows[2:])
+        digest = hashlib.sha256(stable_body.encode("utf-8")).hexdigest()
+        now_mono = time.monotonic()
+
+        written: List[str] = []
+        with _WRITE_LOCK:
+            for p in targets:
+                norm_p = os.path.normcase(os.path.abspath(p))
+                prev = _LAST_EXPORT_CACHE.get(norm_p)
+                if (not force) and prev is not None and prev[0] == digest and (now_mono - prev[1]) < 30.0 and os.path.exists(p):
+                    continue
+                _atomic_write_text(p, payload)
+                _LAST_EXPORT_CACHE[norm_p] = (digest, now_mono)
+                written.append(p)
+
+            _LAST_COUNTS_CACHE.update({
+                "updated_at": format_wib_timestamp(default_now=True),
+                "paths": list(targets),
+                "counts": dict(counts),
+            })
+
+        return {"ok": True, "written_paths": written, "target_paths": targets, "counts": counts}
+    except Exception as exc:
+        if not silent:
+            raise
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "written_paths": [],
+            "counts": {"smc": 0, "snr": 0, "fvg": 0, "plan": 0},
+        }
+
+
+def install_mql5_indicator(mt5_api: Any = None) -> Dict[str, Any]:
+    """
+    Salin `mql5/XAUUSD_ZoneOverlay.mq5` dari workspace ke folder `<data_path>/MQL5/Indicators/` milik MT5 aktif.
+    """
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src_path = os.path.join(root_dir, "mql5", "XAUUSD_ZoneOverlay.mq5")
+    if not os.path.isfile(src_path):
+        return {"ok": False, "reason": f"File sumber indikator tidak ditemukan: {src_path}"}
+
+    t_info = _query_terminal_info(mt5_api=mt5_api)
+    data_path = str(getattr(t_info, "data_path", "") or "").strip() if t_info is not None else ""
+    if not data_path or not os.path.isdir(data_path):
+        return {
+            "ok": False,
+            "src_path": src_path,
+            "reason": "Terminal MT5 tidak terhubung / data_path MT5 tidak ditemukan. Pastikan MT5 terbuka & terhubung.",
+        }
+
+    ind_dir = os.path.join(data_path, "MQL5", "Indicators")
+    os.makedirs(ind_dir, exist_ok=True)
+    dst_path = os.path.join(ind_dir, "XAUUSD_ZoneOverlay.mq5")
+    shutil.copy2(src_path, dst_path)
+
+    return {
+        "ok": True,
+        "src_path": src_path,
+        "dst_path": dst_path,
+        "overlay_paths": resolve_mt5_overlay_paths(mt5_api=mt5_api),
+    }
+
+
+def get_overlay_status_text(mt5_api: Any = None) -> str:
+    """Kembalikan ringkasan status MT5 Chart Overlay & panduan pemasangan untuk CLI."""
+    enabled = _env_bool("MT5_OVERLAY_ENABLED", True)
+    paths = resolve_mt5_overlay_paths(mt5_api=mt5_api)
+    t_info = _query_terminal_info(mt5_api=mt5_api)
+    data_path = str(getattr(t_info, "data_path", "") or "").strip() if t_info is not None else ""
+    ind_installed = bool(data_path and os.path.isfile(os.path.join(data_path, "MQL5", "Indicators", "XAUUSD_ZoneOverlay.mq5")))
+    cnt = _LAST_COUNTS_CACHE.get("counts") or {}
+
+    lines = [
+        "=" * 70,
+        "STATUS MT5 CHART OVERLAY (READ-ONLY VISUAL)",
+        "=" * 70,
+        f"Status Export    : {'AKTIF' if enabled else 'NONAKTIF'}",
+        f"File Overlay     : {_overlay_filename()}",
+        f"Indikator MQL5   : {'TERPASANG' if ind_installed else 'BELUM DI-COPY (jalankan: chart install)'}",
+        f"Update Terakhir  : {_LAST_COUNTS_CACHE.get('updated_at', '-')}",
+        f"Jumlah Zona      : SMC={cnt.get('smc', 0)} | SNR={cnt.get('snr', 0)} | FVG={cnt.get('fvg', 0)} | Plan={cnt.get('plan', 0)}",
+        "Lokasi Target    :",
+    ]
+    if paths:
+        for p in paths:
+            exists_mark = "ADA" if os.path.isfile(p) else "MENUNGGU SCAN"
+            lines.append(f"  - [{exists_mark}] {p}")
+    else:
+        lines.append("  - (MT5 belum terhubung / folder Files tidak terdeteksi)")
+    lines.extend([
+        "-" * 70,
+        "Cara Aktifkan di MT5:",
+        "  1. Ketik 'chart install' di CLI ini untuk menyalin XAUUSD_ZoneOverlay.mq5 ke MT5.",
+        "  2. Buka MetaEditor dari MT5 (F4) -> buka Indicators\\XAUUSD_ZoneOverlay.mq5 -> Compile (F7).",
+        "  3. Di MT5 Navigator -> Indicators -> drag 'XAUUSD_ZoneOverlay' ke chart XAUUSD.",
+        "=" * 70,
+    ])
+    return "\n".join(lines)

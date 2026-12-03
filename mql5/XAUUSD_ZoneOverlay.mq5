@@ -88,14 +88,15 @@ void DrawZoneRect(const string obj_name,
                   double p2,
                   color clr,
                   ENUM_LINE_STYLE style,
-                  int width)
+                  int width,
+                  bool fill_box)
 {
    if(ObjectCreate(0, obj_name, OBJ_RECTANGLE, 0, t1, p1, t2, p2))
    {
       ObjectSetInteger(0, obj_name, OBJPROP_COLOR, clr);
       ObjectSetInteger(0, obj_name, OBJPROP_STYLE, style);
       ObjectSetInteger(0, obj_name, OBJPROP_WIDTH, width);
-      ObjectSetInteger(0, obj_name, OBJPROP_FILL, InpFillZones);
+      ObjectSetInteger(0, obj_name, OBJPROP_FILL, fill_box);
       ObjectSetInteger(0, obj_name, OBJPROP_BACK, true);
       ObjectSetInteger(0, obj_name, OBJPROP_SELECTABLE, false);
       ObjectSetInteger(0, obj_name, OBJPROP_SELECTED, false);
@@ -151,7 +152,49 @@ void DrawPlanLine(const string obj_name,
       ObjectSetInteger(0, obj_name, OBJPROP_SELECTED, false);
       ObjectSetInteger(0, obj_name, OBJPROP_HIDDEN, true);
    }
-   DrawZoneText(obj_name + "_T", t2, price, " " + label, clr);
+   DrawZoneText(obj_name + "_T", t1, price, " " + label, clr);
+}
+
+//+------------------------------------------------------------------+
+//| Pilih posisi Y label agar tidak bertumpuk di sisi kanan          |
+//+------------------------------------------------------------------+
+double PickNonOverlappingY(double preferred_y,
+                           double alt1_y,
+                           double alt2_y,
+                           double min_gap,
+                           double &used_y[],
+                           int &used_cnt)
+{
+   double cands[5];
+   cands[0] = preferred_y;
+   cands[1] = alt1_y;
+   cands[2] = alt2_y;
+   cands[3] = preferred_y + min_gap;
+   cands[4] = preferred_y - min_gap;
+
+   for(int c = 0; c < 5; c++)
+   {
+      double py = cands[c];
+      if(py <= 0.0)
+         continue;
+      bool clash = false;
+      for(int k = 0; k < used_cnt; k++)
+      {
+         if(MathAbs(py - used_y[k]) < min_gap)
+         {
+            clash = true;
+            break;
+         }
+      }
+      if(!clash)
+      {
+         ArrayResize(used_y, used_cnt + 1);
+         used_y[used_cnt] = py;
+         used_cnt++;
+         return py;
+      }
+   }
+   return preferred_y;
 }
 
 //+------------------------------------------------------------------+
@@ -244,6 +287,12 @@ void RefreshOverlay(const bool force_redraw = false)
    int cnt_smc = 0;
    int cnt_snr = 0;
    int cnt_fvg = 0;
+   double live_px = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double p_max = ChartGetDouble(0, CHART_PRICE_MAX);
+   double p_min = ChartGetDouble(0, CHART_PRICE_MIN);
+   double min_gap = (p_max > p_min) ? MathMax(0.8, (p_max - p_min) * 0.022) : 1.5;
+   double used_lbl_y[];
+   int used_lbl_cnt = 0;
 
    for(int i = 0; i < line_count; i++)
    {
@@ -261,6 +310,8 @@ void RefreshOverlay(const bool force_redraw = false)
       double mid       = StringToDouble(cols[7]);
       long   start_sec = StringToInteger(cols[8]);
       double score     = StringToDouble(cols[9]);
+      string freshness = cols[11];
+      string z_status  = cols[12];
       string label     = cols[13];
 
       if(kind == "META")
@@ -279,42 +330,68 @@ void RefreshOverlay(const bool force_redraw = false)
       {
          if(!InpShowSMC || score < InpMinScore || lo <= 0.0 || hi < lo)
             continue;
+         bool is_sup = (StringFind(z_type, "SUPPLY") >= 0);
+         if(live_px > 0.0)
+         {
+            if(!is_sup && live_px < lo)
+               continue;
+            if(is_sup && live_px > hi)
+               continue;
+         }
          datetime t1 = (start_sec > 0 && (datetime)start_sec < now_t)
                        ? (datetime)start_sec
                        : (now_t - 80 * period_sec);
-         bool is_sup = (StringFind(z_type, "SUPPLY") >= 0);
+         bool is_active = (z_status == "ACTIVE");
+         bool do_fill = (InpFillZones && is_active);
+         int line_w = (score >= 70.0) ? 2 : 1;
+         ENUM_LINE_STYLE lstyle = is_active ? STYLE_SOLID : STYLE_DOT;
          color clr = is_sup ? InpColorSmcSupply : InpColorSmcDemand;
          string nm = StringFormat("%sSMC_%d", OBJ_PREFIX, i);
-         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_SOLID, 1);
-         DrawZoneText(nm + "_T", t_right, hi, " " + label, clr);
+         DrawZoneRect(nm, t1, t_right, lo, hi, clr, lstyle, line_w, do_fill);
+         double lbl_y = PickNonOverlappingY(hi, mid, lo, min_gap, used_lbl_y, used_lbl_cnt);
+         DrawZoneText(nm + "_T", t_right, lbl_y, " " + label, clr);
          cnt_smc++;
       }
       else if(kind == "SNR_ZONE")
       {
          if(!InpShowSNR || score < InpMinScore || lo <= 0.0 || hi < lo)
             continue;
+         bool is_res = (StringFind(z_type, "RES") >= 0 || StringFind(z_type, "SUPPLY") >= 0);
+         if(live_px > 0.0)
+         {
+            if(!is_res && live_px < lo)
+               continue;
+            if(is_res && live_px > hi)
+               continue;
+         }
          datetime t1 = (start_sec > 0 && (datetime)start_sec < now_t)
                        ? (datetime)start_sec
                        : (now_t - 100 * period_sec);
-         bool is_res = (StringFind(z_type, "RES") >= 0 || StringFind(z_type, "SUPPLY") >= 0);
+         int line_w = (score >= 70.0) ? 2 : 1;
          color clr = is_res ? InpColorSnrRes : InpColorSnrSup;
          string nm = StringFormat("%sSNR_%d", OBJ_PREFIX, i);
-         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_DASH, 1);
-         DrawZoneText(nm + "_T", t_right, lo, " " + label, clr);
+         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_DASH, line_w, false);
+         double lbl_y = PickNonOverlappingY(lo, mid, hi, min_gap, used_lbl_y, used_lbl_cnt);
+         DrawZoneText(nm + "_T", t_right, lbl_y, " " + label, clr);
          cnt_snr++;
       }
       else if(kind == "FVG")
       {
          if(!InpShowFVG || score < InpMinScore || lo <= 0.0 || hi <= lo)
             continue;
+         if(StringFind(freshness, "FULL") >= 0 || StringFind(freshness, "FILLED") >= 0 || freshness == "MITIGATED" || StringFind(label, "(FULL)") >= 0)
+            continue;
+         bool is_bear = (StringFind(z_type, "BEAR") >= 0);
+         if(live_px > 0.0 && !is_bear && live_px < lo)
+            continue;
          datetime t1 = (start_sec > 0 && (datetime)start_sec < now_t)
                        ? (datetime)start_sec
                        : (now_t - 60 * period_sec);
-         bool is_bear = (StringFind(z_type, "BEAR") >= 0);
          color clr = is_bear ? InpColorFvgBear : InpColorFvgBull;
          string nm = StringFormat("%sFVG_%d", OBJ_PREFIX, i);
-         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_DOT, 1);
-         DrawZoneText(nm + "_T", t_right, mid, " " + label, clr);
+         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_DOT, 1, false);
+         double lbl_y = PickNonOverlappingY(mid, hi, lo, min_gap, used_lbl_y, used_lbl_cnt);
+         DrawZoneText(nm + "_T", t_right, lbl_y, " " + label, clr);
          cnt_fvg++;
       }
       else if(kind == "PLAN_ENTRY" || kind == "PLAN_SL" || kind == "PLAN_TP")

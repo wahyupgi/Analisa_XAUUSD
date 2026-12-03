@@ -25,6 +25,11 @@ _HEADER_COLS = (
     "KIND\tID\tSOURCE\tTF\tTYPE\tLOW\tHIGH\tMID\tSTART_TS\tSCORE\tGRADE\tFRESHNESS\tSTATUS\tLABEL"
 )
 _INVALID_MARKERS = frozenset({"INVALIDATED", "BROKEN", "REJECTED", "EXPIRED", "MITIGATED"})
+_FILLED_FVG_MARKERS = frozenset(
+    {"FULLY_MITIGATED", "FULL", "FILLED", "MITIGATED", "INVALIDATED", "BROKEN", "EXPIRED"}
+)
+_MAX_OVERLAY_SMC_ZONES = 8
+_MAX_OVERLAY_SNR_ZONES = 8
 
 _WRITE_LOCK = threading.Lock()
 _LAST_EXPORT_CACHE: Dict[str, Tuple[str, float]] = {}
@@ -225,7 +230,16 @@ def _extract_meta(
     return h4, h1, px
 
 
-def _is_valid_smc_zone(zd: Dict[str, Any]) -> bool:
+def _is_price_on_valid_side(is_buy_zone: bool, lo: float, hi: float, cur_px: float) -> bool:
+    """Pastikan zona buy berada di/bawah harga saat ini dan zona sell berada di/atas harga saat ini."""
+    if cur_px <= 0.0:
+        return True
+    if is_buy_zone:
+        return cur_px >= lo
+    return cur_px <= hi
+
+
+def _is_valid_smc_zone(zd: Dict[str, Any], cur_px: float = 0.0) -> bool:
     if zd.get("is_valid") is False or zd.get("is_broken") is True or zd.get("is_expired") is True:
         return False
     for k in ("status", "freshness", "lifecycle_status"):
@@ -233,10 +247,15 @@ def _is_valid_smc_zone(zd: Dict[str, Any]) -> bool:
             return False
     lo = _safe_float(zd.get("price_low", zd.get("low")), 0.0)
     hi = _safe_float(zd.get("price_high", zd.get("high")), 0.0)
-    return lo > 0.0 and hi >= lo
+    if not (lo > 0.0 and hi >= lo):
+        return False
+    z_type = str(zd.get("zone_type") or zd.get("type") or "").upper()
+    if z_type in ("DEMAND", "SUPPLY"):
+        return _is_price_on_valid_side(z_type == "DEMAND", lo, hi, cur_px)
+    return True
 
 
-def _is_valid_snr_zone(zd: Dict[str, Any]) -> bool:
+def _is_valid_snr_zone(zd: Dict[str, Any], cur_px: float = 0.0) -> bool:
     if zd.get("is_valid") is False or zd.get("is_broken") is True:
         return False
     for k in ("lifecycle_status", "status", "freshness"):
@@ -244,7 +263,35 @@ def _is_valid_snr_zone(zd: Dict[str, Any]) -> bool:
             return False
     lo = _safe_float(zd.get("low", zd.get("price_low")), 0.0)
     hi = _safe_float(zd.get("high", zd.get("price_high")), 0.0)
-    return lo > 0.0 and hi >= lo
+    if not (lo > 0.0 and hi >= lo):
+        return False
+    z_type = str(zd.get("zone_type") or zd.get("type") or "").upper()
+    is_res = z_type in ("RESISTANCE", "SUPPLY")
+    return _is_price_on_valid_side(not is_res, lo, hi, cur_px)
+
+
+def _is_valid_fvg_for_overlay(
+    fvg: Dict[str, Any],
+    parent_z_type: str,
+    parent_lo: float,
+    parent_hi: float,
+    cur_px: float,
+) -> bool:
+    """Saring FVG yang sudah terisi penuh (FULL/MITIGATED) atau berada di sisi harga yang berlawanan."""
+    f_lo = _safe_float(fvg.get("price_low", fvg.get("low")), 0.0)
+    f_hi = _safe_float(fvg.get("price_high", fvg.get("high")), 0.0)
+    if not (f_lo > 0.0 and f_hi > f_lo):
+        return False
+    f_st = _sanitize_tsv(fvg.get("status") or "UNTOUCHED").upper()
+    if f_st in _FILLED_FVG_MARKERS or "FULL" in f_st or "FILLED" in f_st:
+        return False
+    if cur_px > 0.0:
+        f_type = _sanitize_tsv(fvg.get("type") or ("BULLISH_FVG" if parent_z_type == "DEMAND" else "BEARISH_FVG")).upper()
+        is_bull = "BULL" in f_type
+        price_in_parent = parent_lo <= cur_px <= parent_hi
+        if not price_in_parent and not _is_price_on_valid_side(is_bull, f_lo, f_hi, cur_px):
+            return False
+    return True
 
 
 def _format_row(
@@ -311,7 +358,7 @@ def build_overlay_rows_with_counts(
     for is_active_bucket, raw_list in ((1, sc.get("active_zones") or []), (0, sc.get("radar_zones") or [])):
         for item in raw_list:
             zd = _to_dict(item)
-            if not zd or not _is_valid_smc_zone(zd):
+            if not zd or not _is_valid_smc_zone(zd, cur_px=cur_px):
                 continue
             zid = _sanitize_tsv(zd.get("zone_id") or "")
             if not zid or zid in seen_smc:
@@ -319,8 +366,17 @@ def build_overlay_rows_with_counts(
             seen_smc.add(zid)
             smc_pool.append((is_active_bucket, zd))
 
-    smc_pool.sort(key=lambda pair: (-pair[0], -_safe_float(pair[1].get("score"), 0.0)))
-    smc_pool = smc_pool[:20]
+    def _smc_sort_key(pair: Tuple[int, Dict[str, Any]]) -> Tuple[int, int, float, float]:
+        is_act, z = pair
+        sc_val = _safe_float(z.get("score"), 0.0)
+        lo_v = _safe_float(z.get("price_low", z.get("low")), 0.0)
+        hi_v = _safe_float(z.get("price_high", z.get("high")), 0.0)
+        mid_v = (lo_v + hi_v) / 2.0
+        dist = abs(cur_px - mid_v) if cur_px > 0.0 else 0.0
+        return (-is_act, -(1 if sc_val >= 70.0 else 0), -sc_val, dist)
+
+    smc_pool.sort(key=_smc_sort_key)
+    smc_pool = smc_pool[:_MAX_OVERLAY_SMC_ZONES]
 
     for is_active_bucket, zd in smc_pool:
         zid = _sanitize_tsv(zd.get("zone_id") or "")
@@ -340,19 +396,18 @@ def build_overlay_rows_with_counts(
         counts["smc"] += 1
 
         fvg = zd.get("fvg_confirmation")
-        if isinstance(fvg, dict):
+        if isinstance(fvg, dict) and _is_valid_fvg_for_overlay(fvg, z_type, lo, hi, cur_px):
             f_lo = _safe_float(fvg.get("price_low", fvg.get("low")), 0.0)
             f_hi = _safe_float(fvg.get("price_high", fvg.get("high")), 0.0)
-            if f_lo > 0.0 and f_hi > f_lo:
-                f_type = _sanitize_tsv(fvg.get("type") or ("BULLISH_FVG" if z_type == "DEMAND" else "BEARISH_FVG")).upper()
-                f_st = _sanitize_tsv(fvg.get("status") or "UNTOUCHED").upper()
-                f_short = "BULL" if "BULL" in f_type else "BEAR"
-                f_st_short = "UNT" if f_st == "UNTOUCHED" else ("PART" if "PART" in f_st else "FULL")
-                f_ts = _to_mt5_epoch(fvg.get("time")) or start_ts
-                f_mid = (f_lo + f_hi) / 2.0
-                f_lbl = f"FVG {tf} {f_short} ({f_st_short})"
-                rows.append(_format_row("FVG", f"FVG_{zid}", "SMC", tf, f_type, f_lo, f_hi, f_mid, f_ts, score, grade, f_st, status, f_lbl))
-                counts["fvg"] += 1
+            f_type = _sanitize_tsv(fvg.get("type") or ("BULLISH_FVG" if z_type == "DEMAND" else "BEARISH_FVG")).upper()
+            f_st = _sanitize_tsv(fvg.get("status") or "UNTOUCHED").upper()
+            f_short = "BULL" if "BULL" in f_type else "BEAR"
+            f_st_short = "UNT" if f_st == "UNTOUCHED" else "PART"
+            f_ts = _to_mt5_epoch(fvg.get("time")) or start_ts
+            f_mid = (f_lo + f_hi) / 2.0
+            f_lbl = f"FVG {tf} {f_short} ({f_st_short})"
+            rows.append(_format_row("FVG", f"FVG_{zid}", "SMC", tf, f_type, f_lo, f_hi, f_mid, f_ts, score, grade, f_st, status, f_lbl))
+            counts["fvg"] += 1
 
     # 2. SNR Zones
     snr_sc = snr_wrap.get("scan_result") if isinstance(snr_wrap.get("scan_result"), dict) else snr_wrap
@@ -366,7 +421,7 @@ def build_overlay_rows_with_counts(
     snr_pool: List[Dict[str, Any]] = []
     seen_snr = set()
     for zd in snr_raw_list:
-        if not _is_valid_snr_zone(zd):
+        if not _is_valid_snr_zone(zd, cur_px=cur_px):
             continue
         zid = _sanitize_tsv(zd.get("zone_id") or "")
         if not zid or zid in seen_snr:
@@ -374,8 +429,8 @@ def build_overlay_rows_with_counts(
         seen_snr.add(zid)
         snr_pool.append(zd)
 
-    snr_pool.sort(key=lambda z: -_safe_float(z.get("score"), 0.0))
-    snr_pool = snr_pool[:20]
+    snr_pool.sort(key=lambda z: (-(1 if _safe_float(z.get("score"), 0.0) >= 70.0 else 0), -_safe_float(z.get("score"), 0.0)))
+    snr_pool = snr_pool[:_MAX_OVERLAY_SNR_ZONES]
 
     for zd in snr_pool:
         zid = _sanitize_tsv(zd.get("zone_id") or "")

@@ -287,6 +287,125 @@ class TestMT5ChartOverlay(unittest.TestCase):
             status_txt = get_overlay_status_text(mt5_api=stub)
             self.assertIn(".ex5 siap pakai", status_txt)
 
+    def test_smart_zone_and_fvg_directional_and_filled_filtering(self):
+        scan_result = {
+            "symbol": "XAUUSDc",
+            "current_price": 3665.73,
+            "htf_context": {"H4": "BULLISH", "H1": "BULLISH"},
+            "active_zones": [
+                {
+                    "zone_id": "DEMAND_VALID_BELOW",
+                    "timeframe": "M15",
+                    "zone_type": "DEMAND",
+                    "price_low": 3655.00,
+                    "price_high": 3660.00,
+                    "score": 82.0,
+                    "grade": "A",
+                    "freshness": "FRESH",
+                    "zone_relevance": "ACTIVE",
+                    "is_valid": True,
+                    "is_broken": False,
+                    # FVG yang sudah FULLY_MITIGATED di atas harga tidak boleh digambar lagi
+                    "fvg_confirmation": {
+                        "type": "BULLISH_FVG",
+                        "price_low": 3668.00,
+                        "price_high": 3678.00,
+                        "status": "FULLY_MITIGATED",
+                    },
+                },
+                {
+                    "zone_id": "DEMAND_WRONG_SIDE_ABOVE_PRICE",
+                    "timeframe": "M5",
+                    "zone_type": "DEMAND",
+                    "price_low": 3670.00,
+                    "price_high": 3675.00,
+                    "score": 80.0,
+                    "grade": "A",
+                    "freshness": "FRESH",
+                    "zone_relevance": "ACTIVE",
+                    "is_valid": True,
+                    "is_broken": False,
+                },
+                {
+                    "zone_id": "SUPPLY_VALID_ABOVE",
+                    "timeframe": "H1",
+                    "zone_type": "SUPPLY",
+                    "price_low": 3685.00,
+                    "price_high": 3692.00,
+                    "score": 85.0,
+                    "grade": "A",
+                    "freshness": "FRESH",
+                    "zone_relevance": "ACTIVE",
+                    "is_valid": True,
+                    "is_broken": False,
+                    "fvg_confirmation": {
+                        "type": "BEARISH_FVG",
+                        "price_low": 3680.00,
+                        "price_high": 3684.50,
+                        "status": "UNTOUCHED",
+                    },
+                },
+                {
+                    "zone_id": "SUPPLY_WRONG_SIDE_BELOW_PRICE",
+                    "timeframe": "M5",
+                    "zone_type": "SUPPLY",
+                    "price_low": 3640.00,
+                    "price_high": 3645.00,
+                    "score": 78.0,
+                    "grade": "A",
+                    "freshness": "FRESH",
+                    "zone_relevance": "ACTIVE",
+                    "is_valid": True,
+                    "is_broken": False,
+                },
+            ],
+        }
+        snr_result = {
+            "scan_result": {
+                "supports": [
+                    {
+                        "zone_id": "SNR_SUP_WRONG_ABOVE",
+                        "timeframe": "M15",
+                        "zone_type": "SUPPORT",
+                        "low": 3672.00,
+                        "high": 3676.00,
+                        "score": 75.0,
+                    },
+                    {
+                        "zone_id": "SNR_SUP_VALID_BELOW",
+                        "timeframe": "M30",
+                        "zone_type": "SUPPORT",
+                        "low": 3648.00,
+                        "high": 3652.00,
+                        "score": 81.0,
+                    },
+                ],
+                "resistances": [
+                    {
+                        "zone_id": "SNR_RES_WRONG_BELOW",
+                        "timeframe": "M15",
+                        "zone_type": "RESISTANCE",
+                        "low": 3630.00,
+                        "high": 3634.00,
+                        "score": 75.0,
+                    }
+                ],
+            }
+        }
+
+        rows = build_overlay_rows(scan_result=scan_result, snr_result=snr_result, symbol="XAUUSDc")
+        ids = [ln.split("\t")[1] for ln in rows[1:]]
+        self.assertIn("DEMAND_VALID_BELOW", ids)
+        self.assertIn("SUPPLY_VALID_ABOVE", ids)
+        self.assertIn("FVG_SUPPLY_VALID_ABOVE", ids)
+        self.assertIn("SNR_SUP_VALID_BELOW", ids)
+
+        self.assertNotIn("FVG_DEMAND_VALID_BELOW", ids)
+        self.assertNotIn("DEMAND_WRONG_SIDE_ABOVE_PRICE", ids)
+        self.assertNotIn("SUPPLY_WRONG_SIDE_BELOW_PRICE", ids)
+        self.assertNotIn("SNR_SUP_WRONG_ABOVE", ids)
+        self.assertNotIn("SNR_RES_WRONG_BELOW", ids)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

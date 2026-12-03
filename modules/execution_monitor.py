@@ -1165,11 +1165,153 @@ def handle_auto_cli_command(
         ) if state_now else ""
         return {"ok": True, "subcommand": "loose", "output": f"[LOOSE MODE] {'ON' if state_now else 'OFF'}{extra_l}"}
 
+    # 13. AUTO BE / CANCEL / CLOSE (khusus order/posisi milik scanner)
+    if sub == "be":
+        if not acc.get("connected"):
+            return {"ok": False, "subcommand": "be", "output": "[DISCONNECTED] MT5 tidak terhubung."}
+        magic = int(conf.get("SCANNER_MAGIC_NUMBER", 20260991))
+        with MT5_IPC_LOCK:
+            all_pos = list(mon.mt5.positions_get(symbol=mon.symbol) or mon.mt5.positions_get() or ())
+        sc_pos = [p for p in all_pos if is_scanner_owned_item(p, magic)]
+
+        target_tkt: Optional[int] = None
+        if arg2:
+            try:
+                target_tkt = int(arg2.lstrip("#"))
+            except ValueError:
+                return {"ok": False, "subcommand": "be", "output": f"[ERROR] Format ticket tidak valid: '{arg2}'."}
+            if any(int(getattr(p, "ticket", 0) or 0) == target_tkt for p in all_pos if not is_scanner_owned_item(p, magic)):
+                return {"ok": False, "subcommand": "be", "output": f"[DITOLAK] Posisi #{target_tkt} adalah posisi MANUAL (dilindungi)."}
+            matched = [p for p in sc_pos if int(getattr(p, "ticket", 0) or 0) == target_tkt]
+            if not matched:
+                return {"ok": False, "subcommand": "be", "output": f"[INFO] Posisi scanner #{target_tkt} tidak ditemukan."}
+            pos = matched[0]
+        else:
+            if not sc_pos:
+                return {"ok": False, "subcommand": "be", "output": "[INFO] Tidak ada posisi scanner aktif untuk di-BE+."}
+            if len(sc_pos) > 1:
+                t_list = ", ".join(f"#{getattr(p, 'ticket', '-')}" for p in sc_pos)
+                return {"ok": False, "subcommand": "be", "output": f"[INFO] Ada {len(sc_pos)} posisi scanner ({t_list}). Pilih ticket: /be <ticket>"}
+            pos = sc_pos[0]
+
+        tkt = int(getattr(pos, "ticket", 0) or 0)
+        pos_sym = str(getattr(pos, "symbol", mon.symbol) or mon.symbol)
+        is_buy = int(getattr(pos, "type", 0) or 0) == 0
+        entry_px = float(getattr(pos, "price_open", 0.0) or 0.0)
+        cur_sl = float(getattr(pos, "sl", 0.0) or 0.0)
+        cur_tp = float(getattr(pos, "tp", 0.0) or 0.0)
+
+        with MT5_IPC_LOCK:
+            tick = mon.mt5.symbol_info_tick(pos_sym)
+            sym_info = mon.mt5.symbol_info(pos_sym)
+        if tick is None:
+            return {"ok": False, "subcommand": "be", "output": f"[ERROR] Tick {pos_sym} tidak tersedia."}
+        bid = float(getattr(tick, "bid", 0.0) or 0.0)
+        ask = float(getattr(tick, "ask", 0.0) or 0.0)
+        point = float(getattr(sym_info, "point", 0.01) or 0.01) if sym_info else 0.01
+        stops_lvl = float(getattr(sym_info, "trade_stops_level", 0) or 0) * point if sym_info else 0.0
+        freeze_lvl = float(getattr(sym_info, "trade_freeze_level", 0) or 0) * point if sym_info else 0.0
+        min_brk_dist = max(stops_lvl, freeze_lvl, 0.05)
+
+        from modules.execution_engine import normalize_price_to_tick
+        lock_pts = max(float(conf.get("BREAK_EVEN_LOCK_POINTS", 0.30) or 0.30), 0.30)
+        raw_be_sl = (entry_px + lock_pts) if is_buy else (entry_px - lock_pts)
+        norm_be_sl = normalize_price_to_tick(raw_be_sl, sym_info, symbol=pos_sym)
+
+        if is_buy:
+            if cur_sl > 0 and norm_be_sl <= cur_sl + 1e-6:
+                return {"ok": False, "subcommand": "be", "output": f"[INFO] SL #{tkt} ({cur_sl:.2f}) sudah berada di atas/sama dengan BE+ ({norm_be_sl:.2f})."}
+            if (bid - norm_be_sl) < min_brk_dist:
+                return {"ok": False, "subcommand": "be", "output": f"[GAGAL] Posisi #{tkt} belum cukup profit untuk BE+ {norm_be_sl:.2f} (Bid saat ini: {bid:.2f})."}
+        else:
+            if cur_sl > 0 and norm_be_sl >= cur_sl - 1e-6:
+                return {"ok": False, "subcommand": "be", "output": f"[INFO] SL #{tkt} ({cur_sl:.2f}) sudah berada di bawah/sama dengan BE+ ({norm_be_sl:.2f})."}
+            if (norm_be_sl - ask) < min_brk_dist:
+                return {"ok": False, "subcommand": "be", "output": f"[GAGAL] Posisi #{tkt} belum cukup profit untuk BE+ {norm_be_sl:.2f} (Ask saat ini: {ask:.2f})."}
+
+        m_res = mon.engine.modify_scanner_position_sl_tp(tkt, new_sl=norm_be_sl, new_tp=cur_tp, symbol=pos_sym)
+        if not m_res.get("modified"):
+            return {"ok": False, "subcommand": "be", "output": f"[GAGAL] Gagal geser SL #{tkt} ke BE+: {m_res.get('reason', 'MODIFY_FAILED')}"}
+        return {
+            "ok": True,
+            "subcommand": "be",
+            "output": f"[BERHASIL] SL posisi #{tkt} ({pos_sym}) digeser ke BE+ {m_res['sl']:.2f} (Entry: {entry_px:.2f} | Old SL: {cur_sl:.2f}).",
+        }
+
+    if sub == "cancel":
+        if not acc.get("connected"):
+            return {"ok": False, "subcommand": "cancel", "output": "[DISCONNECTED] MT5 tidak terhubung."}
+        magic = int(conf.get("SCANNER_MAGIC_NUMBER", 20260991))
+        with MT5_IPC_LOCK:
+            all_ords = list(mon.mt5.orders_get(symbol=mon.symbol) or mon.mt5.orders_get() or ())
+        sc_ords = [o for o in all_ords if is_scanner_owned_item(o, magic)]
+
+        if arg2:
+            try:
+                target_tkt = int(arg2.lstrip("#"))
+            except ValueError:
+                return {"ok": False, "subcommand": "cancel", "output": f"[ERROR] Format ticket tidak valid: '{arg2}'."}
+            if any(int(getattr(o, "ticket", 0) or 0) == target_tkt for o in all_ords if not is_scanner_owned_item(o, magic)):
+                return {"ok": False, "subcommand": "cancel", "output": f"[DITOLAK] Pending order #{target_tkt} adalah order MANUAL (dilindungi)."}
+            matched = [o for o in sc_ords if int(getattr(o, "ticket", 0) or 0) == target_tkt]
+            if not matched:
+                return {"ok": False, "subcommand": "cancel", "output": f"[INFO] Pending order scanner #{target_tkt} tidak ditemukan."}
+            ord_obj = matched[0]
+        else:
+            if not sc_ords:
+                return {"ok": False, "subcommand": "cancel", "output": "[INFO] Tidak ada pending order scanner aktif."}
+            if len(sc_ords) > 1:
+                t_list = ", ".join(f"#{getattr(o, 'ticket', '-')}" for o in sc_ords)
+                return {"ok": False, "subcommand": "cancel", "output": f"[INFO] Ada {len(sc_ords)} pending scanner ({t_list}). Pilih ticket: /cancel <ticket>"}
+            ord_obj = sc_ords[0]
+
+        tkt = int(getattr(ord_obj, "ticket", 0) or 0)
+        ord_sym = str(getattr(ord_obj, "symbol", mon.symbol) or mon.symbol)
+        c_res = mon.engine.cancel_scanner_pending_order(tkt, symbol=ord_sym, reason="USER_CANCEL_COMMAND")
+        if not c_res.get("cancelled"):
+            return {"ok": False, "subcommand": "cancel", "output": f"[GAGAL] Gagal cancel pending #{tkt}: {c_res.get('reason', 'CANCEL_FAILED')}"}
+        return {"ok": True, "subcommand": "cancel", "output": f"[BERHASIL] Pending order scanner #{tkt} ({ord_sym}) dibatalkan."}
+
+    if sub == "close":
+        if not acc.get("connected"):
+            return {"ok": False, "subcommand": "close", "output": "[DISCONNECTED] MT5 tidak terhubung."}
+        magic = int(conf.get("SCANNER_MAGIC_NUMBER", 20260991))
+        with MT5_IPC_LOCK:
+            all_pos = list(mon.mt5.positions_get(symbol=mon.symbol) or mon.mt5.positions_get() or ())
+        sc_pos = [p for p in all_pos if is_scanner_owned_item(p, magic)]
+
+        if arg2 and arg2 != "confirm":
+            try:
+                target_tkt = int(arg2.lstrip("#"))
+            except ValueError:
+                return {"ok": False, "subcommand": "close", "output": f"[ERROR] Format ticket tidak valid: '{arg2}'."}
+            if any(int(getattr(p, "ticket", 0) or 0) == target_tkt for p in all_pos if not is_scanner_owned_item(p, magic)):
+                return {"ok": False, "subcommand": "close", "output": f"[DITOLAK] Posisi #{target_tkt} adalah posisi MANUAL (dilindungi)."}
+            matched = [p for p in sc_pos if int(getattr(p, "ticket", 0) or 0) == target_tkt]
+            if not matched:
+                return {"ok": False, "subcommand": "close", "output": f"[INFO] Posisi scanner #{target_tkt} tidak ditemukan."}
+            pos = matched[0]
+        else:
+            if not sc_pos:
+                return {"ok": False, "subcommand": "close", "output": "[INFO] Tidak ada posisi scanner aktif."}
+            if len(sc_pos) > 1:
+                t_list = ", ".join(f"#{getattr(p, 'ticket', '-')}" for p in sc_pos)
+                return {"ok": False, "subcommand": "close", "output": f"[INFO] Ada {len(sc_pos)} posisi scanner ({t_list}). Pilih ticket: /close <ticket> confirm"}
+            pos = sc_pos[0]
+
+        tkt = int(getattr(pos, "ticket", 0) or 0)
+        pos_sym = str(getattr(pos, "symbol", mon.symbol) or mon.symbol)
+        cls_res = mon.engine.close_scanner_position(tkt, symbol=pos_sym, reason="USER_CLOSE_COMMAND")
+        if not cls_res.get("closed"):
+            return {"ok": False, "subcommand": "close", "output": f"[GAGAL] Gagal menutup posisi #{tkt}: {cls_res.get('reason', 'CLOSE_FAILED')}"}
+        return {"ok": True, "subcommand": "close", "output": f"[BERHASIL] Posisi scanner #{tkt} ({pos_sym}) ditutup."}
+
     help_auto = (
         "Perintah Auto Trading yang tersedia:\n"
         "  auto status    | auto on       | auto off       | auto real\n"
         "  auto demo      | auto dryrun   | auto semi      | auto approve / reject\n"
         "  auto positions | auto orders   | auto journal   | auto risk\n"
+        "  auto be [id]   | auto cancel [id] | auto close [id]\n"
         "  auto loose [on|off]\n"
         "  auto emergency [close]"
     )

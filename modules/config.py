@@ -934,4 +934,6 @@ def get_telegram_config() -> dict:
         "TELEGRAM_SEND_TIMEOUT_SECONDS": max(1.0, _env_cfg("TELEGRAM_SEND_TIMEOUT_SECONDS", 8.0, float)),
         "TELEGRAM_NOTIFY_EXECUTION": _env_cfg("TELEGRAM_NOTIFY_EXECUTION", True, bool),
         "TELEGRAM_NOTIFY_DRY_RUN": _env_cfg("TELEGRAM_NOTIFY_DRY_RUN", False, bool),
+        "TELEGRAM_NOTIFY_NEWS": _env_cfg("TELEGRAM_NOTIFY_NEWS", True, bool),
+        "TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS": max(15, _env_cfg("TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS", 30, int)),
     }

@@ -31,6 +31,7 @@ from modules.telegram_bot import (
     TelegramBotService,
     format_cli_output_for_telegram,
     format_execution_notification,
+    format_news_alert_notification,
     format_pending_cancelled_notification,
     handle_telegram_cli_command,
     mask_telegram_token,
@@ -601,6 +602,131 @@ class TestTelegramBotIntegration(unittest.TestCase):
             self.assertEqual(send_calls[1]["json"]["text"], "Halo & 123")
         finally:
             fb_bot.stop(timeout=1.0)
+
+    def test_12_news_alert_telegram_notifications(self):
+        pre_alert = (
+            "[US NEWS ALERT] HIGH IMPACT | Nonfarm Payrolls | T-15m (HIGH ALERT)\n"
+            "RELEASE : 19:30 WIB | SOURCE: BLS\n"
+            "XAUUSD RISK : VOLATILE"
+        )
+        gold_alert = (
+            "[GOLD NEWS] NEW | US Dollar / DXY | Potential Impact: POTENTIAL BEARISH\n"
+            "  Euro extends losses against US Dollar | FXStreet (03-Dec 14:16 WIB)"
+        )
+
+        fmt_pre = format_news_alert_notification(pre_alert)
+        self.assertIn("🚨", fmt_pre)
+        self.assertIn("<b>RELEASE:</b> 19:30 WIB", fmt_pre)
+
+        fmt_gold = format_news_alert_notification(gold_alert)
+        self.assertIn("📰", fmt_gold)
+        self.assertIn("[GOLD NEWS]", fmt_gold)
+
+        # notify_news_alert sends once and deduplicates identical alert
+        self.http.calls.clear()
+        self.assertTrue(self.bot.notify_news_alert(pre_alert))
+        self.assertFalse(self.bot.notify_news_alert(pre_alert))
+        self.assertTrue(self.bot.notify_news_alert(gold_alert))
+        self.bot._send_queue.join()
+        send_calls = [c for c in self.http.calls if c["url"].endswith("/sendMessage")]
+        self.assertEqual(len(send_calls), 2)
+        self.assertEqual(send_calls[0]["json"].get("parse_mode"), "HTML")
+
+        # Respects TELEGRAM_NOTIFY_NEWS = False
+        self.cfg_state["TELEGRAM_NOTIFY_NEWS"] = False
+        self.assertFalse(self.bot.notify_news_alert("[US NEWS ALERT] HIGH IMPACT | CPI | T-60m (UPCOMING)"))
+
+    def test_13_be_cancel_close_commands_and_manual_protection(self):
+        # 1) Telegram routing & /close confirmation guard
+        self.cmd_calls.clear()
+        for tg_cmd, expected_cli in [
+            ("/be", "auto be"),
+            ("/be 50001", "auto be 50001"),
+            ("/cancel", "auto cancel"),
+            ("/cancel 50002", "auto cancel 50002"),
+            ("/close confirm", "auto close"),
+            ("/close 50001 confirm", "auto close 50001"),
+            ("/auto be 50001", "auto be 50001"),
+            ("/auto cancel 50002", "auto cancel 50002"),
+            ("/auto close 50001 confirm", "auto close 50001"),
+        ]:
+            reply = self.bot.process_update({"update_id": 1, "message": {"chat": {"id": 123456789}, "text": tg_cmd}})
+            self.assertEqual(reply, f"CMD_OK:{expected_cli}", f"Mismatch for {tg_cmd}")
+
+        # /close without confirm MUST NOT execute auto close
+        self.cmd_calls.clear()
+        r_cls_warn = self.bot.process_update({"update_id": 2, "message": {"chat": {"id": 123456789}, "text": "/close 50001"}})
+        self.assertIn("confirm", r_cls_warn.lower())
+        self.assertEqual(self.cmd_calls, [])
+
+        # /help includes /be, /cancel, /close
+        r_help = self.bot.process_update({"update_id": 3, "message": {"chat": {"id": 123456789}, "text": "/help"}})
+        for cmd_sc in ("/be", "/cancel", "/close"):
+            self.assertIn(cmd_sc, r_help)
+
+        # 2) Backend execution via handle_auto_cli_command with MockMT5 (no live MT5)
+        from unittest.mock import patch
+        from modules.execution_monitor import AutoExecutionMonitor, handle_auto_cli_command
+
+        mt5 = MockMT5()
+        mt5.bid = 3655.00
+        mt5.ask = 3655.30
+        cfg = get_auto_trading_config()
+        mon = AutoExecutionMonitor(mt5_api=mt5, state_mgr=self.state_mgr, cfg=cfg, notifier=self.bot)
+
+        # Scanner BUY position in profit (entry 3645.00, sl 3640.00, current bid 3655.00)
+        mt5.positions.append(SimpleNamespace(
+            ticket=70001, symbol="XAUUSDc", type=0, volume=0.02,
+            price_open=3645.00, sl=3640.00, tp=3665.00, profit=2000.0,
+            magic=SCANNER_MAGIC_NUMBER, comment="XAU_S_BE",
+        ))
+        # Manual position (must be protected)
+        mt5.positions.append(SimpleNamespace(
+            ticket=80001, symbol="XAUUSDc", type=0, volume=0.05,
+            price_open=3640.00, sl=3630.00, tp=3670.00, profit=7500.0,
+            magic=0, comment="manual",
+        ))
+        # Scanner pending order & manual pending order
+        mt5.orders.append(SimpleNamespace(
+            ticket=70002, symbol="XAUUSDc", type=mt5.ORDER_TYPE_BUY_LIMIT,
+            volume_current=0.01, price_open=3635.00, sl=3630.00, tp=3645.00,
+            magic=SCANNER_MAGIC_NUMBER, comment="XAU_S_PEND",
+        ))
+        mt5.orders.append(SimpleNamespace(
+            ticket=80002, symbol="XAUUSDc", type=mt5.ORDER_TYPE_SELL_LIMIT,
+            volume_current=0.01, price_open=3697.99, sl=3704.00, tp=3686.00,
+            magic=0, comment="manual",
+        ))
+
+        with patch("modules.execution_monitor.get_auto_execution_monitor", return_value=mon):
+            # Manual protection checks
+            r_man_be = handle_auto_cli_command("auto be 80001")
+            self.assertFalse(r_man_be["ok"])
+            self.assertIn("MANUAL", r_man_be["output"])
+
+            r_man_can = handle_auto_cli_command("auto cancel 80002")
+            self.assertFalse(r_man_can["ok"])
+            self.assertIn("MANUAL", r_man_can["output"])
+
+            r_man_cls = handle_auto_cli_command("auto close 80001")
+            self.assertFalse(r_man_cls["ok"])
+            self.assertIn("MANUAL", r_man_cls["output"])
+
+            # Scanner BE+
+            r_be = handle_auto_cli_command("auto be")
+            self.assertTrue(r_be["ok"], r_be)
+            self.assertIn("BE+", r_be["output"])
+            self.assertGreater(mt5.positions[0].sl, 3645.00)
+
+            # Scanner cancel pending
+            r_can = handle_auto_cli_command("auto cancel")
+            self.assertTrue(r_can["ok"], r_can)
+            self.assertIn("dibatalkan", r_can["output"])
+
+            # Scanner close position
+            r_cls = handle_auto_cli_command("auto close")
+            self.assertTrue(r_cls["ok"], r_cls)
+            self.assertIn("ditutup", r_cls["output"])
 
 
 if __name__ == "__main__":

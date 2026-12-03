@@ -3583,6 +3583,13 @@ class UnifiedMonitor:
             report_lines.append("----------------------------------------------------")
             for na in news_alerts:
                 report_lines.append(na)
+            try:
+                from modules.telegram_bot import get_telegram_bot
+                _tg = get_telegram_bot()
+                for na in news_alerts:
+                    _tg.notify_news_alert(na)
+            except Exception:
+                pass
 
         report_lines.append("====================================================")
         formatted_report = "\n".join(report_lines)

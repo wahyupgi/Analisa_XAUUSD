@@ -54,6 +54,9 @@ _TELEGRAM_BOT_COMMANDS: List[Dict[str, str]] = [
     {"command": "semi", "description": "Aktifkan mode SEMI_AUTO"},
     {"command": "approve", "description": "Setujui setup antrean SEMI_AUTO"},
     {"command": "reject", "description": "Tolak setup antrean SEMI_AUTO"},
+    {"command": "be", "description": "Geser SL posisi scanner ke BE+ (/be [ticket])"},
+    {"command": "cancel", "description": "Batalkan pending scanner (/cancel [ticket])"},
+    {"command": "close", "description": "Tutup posisi scanner (/close [ticket] confirm)"},
     {"command": "loose", "description": "Cek atau ubah LOOSE mode (on/off)"},
     {"command": "off", "description": "Matikan auto trading & cancel pending"},
     {"command": "emergency", "description": "Emergency halt (stop & cancel pending)"},
@@ -89,6 +92,9 @@ _TELEGRAM_HELP_TEXT = (
     "/semi — Mode SEMI_AUTO (perlu persetujuan)\n"
     "/approve — Setujui setup antrean (<code>/approve [id]</code>)\n"
     "/reject — Tolak setup antrean (<code>/reject [id]</code>)\n"
+    "/be — Geser SL posisi scanner ke BE+ (<code>/be [ticket]</code>)\n"
+    "/cancel — Batalkan pending scanner (<code>/cancel [ticket]</code>)\n"
+    "/close — Tutup posisi scanner (<code>/close [ticket] confirm</code>)\n"
     "/loose — Cek/ubah mode loose (<code>/loose [on|off]</code>)\n"
     "/off — Matikan auto trading &amp; cancel pending\n"
     "/emergency — Stop darurat &amp; cancel pending\n"
@@ -404,6 +410,41 @@ def format_pending_cancelled_notification(
     return "\n".join(lines)
 
 
+def format_news_alert_notification(alert_text: str) -> str:
+    """Format alert US News (pra-rilis / pasca-rilis) & Gold News untuk Telegram (HTML)."""
+    raw = strip_ansi_codes(alert_text).strip()
+    if not raw:
+        return ""
+    lines_in = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    first = lines_in[0] if lines_in else ""
+    first_up = first.upper()
+
+    if "[US NEWS ALERT]" in first_up:
+        if "HIGH ALERT" in first_up or "IMMINENT" in first_up:
+            icon = "🚨"
+        elif "CAUTION" in first_up:
+            icon = "⚠️"
+        else:
+            icon = "⏰"
+        out = [f"<b>{icon} {html.escape(first, quote=False)}</b>"]
+    elif "[US NEWS UPDATE]" in first_up:
+        out = [f"<b>📊 {html.escape(first, quote=False)}</b>"]
+    elif "[GOLD NEWS]" in first_up:
+        out = [f"<b>📰 {html.escape(first, quote=False)}</b>"]
+    else:
+        out = [f"<b>📢 {html.escape(first, quote=False)}</b>"]
+
+    for ln in lines_in[1:]:
+        kv = _KV_RE.match(ln)
+        if kv:
+            k_esc = html.escape(kv.group(1).strip(), quote=False)
+            v_esc = html.escape(kv.group(2).strip(), quote=False)
+            out.append(f"• <b>{k_esc}:</b> {v_esc}")
+        else:
+            out.append(f"• {html.escape(ln, quote=False)}")
+    return "\n".join(out)
+
+
 class TelegramBotService:
     """Layanan Telegram Bot 2-arah (outbound queue async + inbound command poller)."""
 
@@ -415,7 +456,9 @@ class TelegramBotService:
         env_setter: Callable[[str, str], bool] = set_env_value,
     ):
         self._cfg_loader = cfg_loader
+        self._custom_http = http_client
         self._http = http_client or requests
+        self._http_local = threading.local()
         self._command_handler = command_handler
         self._env_setter = env_setter
 
@@ -430,6 +473,9 @@ class TelegramBotService:
         self._commands_registered: bool = False
         self._seen_chats: Dict[str, Dict[str, Any]] = {}
         self._seen_lock = threading.Lock()
+        self._news_lock = threading.Lock()
+        self._sent_news_alerts: Dict[str, float] = {}
+        self._last_news_poll_mono: float = 0.0
         self._last_error: str = ""
         self._last_send_ok_at: str = ""
 
@@ -458,11 +504,31 @@ class TelegramBotService:
             self._commands_registered = True
         return res
 
+    def _get_http_client(self) -> Any:
+        """Gunakan requests.Session() per thread (HTTP Keep-Alive) untuk koneksi Telegram cepat."""
+        if self._custom_http is not None:
+            return self._custom_http
+        sess = getattr(self._http_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._http_local.session = sess
+        return sess
+
     def _send_typing(self, chat_id: str) -> None:
-        try:
-            self._api_call("sendChatAction", payload={"chat_id": chat_id, "action": "typing"}, timeout=3.0)
-        except Exception:
-            pass
+        if self._custom_http is not None:
+            try:
+                self._api_call("sendChatAction", payload={"chat_id": chat_id, "action": "typing"}, timeout=3.0)
+            except Exception:
+                pass
+            return
+
+        def _bg_typing() -> None:
+            try:
+                self._api_call("sendChatAction", payload={"chat_id": chat_id, "action": "typing"}, timeout=2.5)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg_typing, name="xauusd-tg-typing", daemon=True).start()
 
     def _api_call(self, method: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 10.0) -> Dict[str, Any]:
         cfg = self._get_cfg()
@@ -472,7 +538,7 @@ class TelegramBotService:
 
         url = f"https://api.telegram.org/bot{token}/{method}"
         try:
-            resp = self._http.post(url, json=(payload or {}), timeout=timeout)
+            resp = self._get_http_client().post(url, json=(payload or {}), timeout=timeout)
             status_code = int(getattr(resp, "status_code", 0) or 0)
             data: Dict[str, Any] = {}
             try:
@@ -703,6 +769,59 @@ class TelegramBotService:
         )
         return self.send_async(msg, use_html=True)
 
+    def notify_news_alert(self, alert_text: str) -> bool:
+        """Kirim notifikasi berita (US News pra-rilis/update atau Gold News) secara non-blocking & terdeduplikasi."""
+        cfg = self._get_cfg()
+        if not cfg.get("TELEGRAM_ENABLED", True) or not cfg.get("TELEGRAM_NOTIFY_NEWS", True):
+            return False
+        if not cfg.get("TELEGRAM_BOT_TOKEN") or not parse_allowed_chat_ids(cfg.get("TELEGRAM_CHAT_ID", "")):
+            return False
+
+        clean = strip_ansi_codes(alert_text).strip()
+        if not clean:
+            return False
+
+        now_m = time.monotonic()
+        with self._news_lock:
+            last_ts = self._sent_news_alerts.get(clean)
+            if last_ts is not None and (now_m - last_ts) < 3600.0:
+                return False
+            self._sent_news_alerts[clean] = now_m
+            if len(self._sent_news_alerts) > 200:
+                cutoff = now_m - 7200.0
+                for k in list(self._sent_news_alerts.keys()):
+                    if self._sent_news_alerts[k] < cutoff:
+                        self._sent_news_alerts.pop(k, None)
+
+        msg = format_news_alert_notification(clean)
+        return self.send_async(msg, use_html=True)
+
+    def poll_and_notify_news_alerts(self, force: bool = False) -> int:
+        """Cek us_news_radar (termasuk peringatan T-60m/T-30m/T-15m/T-5m) dan kirim ke Telegram jika ada alert baru."""
+        cfg = self._get_cfg()
+        if not cfg.get("TELEGRAM_ENABLED", True) or not cfg.get("TELEGRAM_NOTIFY_NEWS", True):
+            return 0
+        if not cfg.get("TELEGRAM_BOT_TOKEN") or not parse_allowed_chat_ids(cfg.get("TELEGRAM_CHAT_ID", "")):
+            return 0
+
+        interval = float(cfg.get("TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS", 30) or 30)
+        now_m = time.monotonic()
+        if not force and self._last_news_poll_mono > 0.0 and (now_m - self._last_news_poll_mono) < interval:
+            return 0
+        self._last_news_poll_mono = now_m
+
+        try:
+            from modules.us_news_radar import get_shared_alert_engine
+            ev_res = get_shared_alert_engine().evaluate() or {}
+        except Exception:
+            return 0
+
+        sent_count = 0
+        for al in ev_res.get("alerts") or []:
+            if self.notify_news_alert(str(al)):
+                sent_count += 1
+        return sent_count
+
     # -------------------------------------------------------------------------
     # INBOUND 2-WAY POLLING & COMMAND DISPATCH
     # -------------------------------------------------------------------------
@@ -807,6 +926,11 @@ class TelegramBotService:
                         self.process_update(upd)
                 else:
                     self._stop_event.wait(timeout=2.0)
+
+                try:
+                    self.poll_and_notify_news_alerts()
+                except Exception:
+                    pass
             except Exception as exc:
                 _catat_error("telegram_poll_loop", exc)
                 self._stop_event.wait(timeout=2.0)
@@ -937,9 +1061,22 @@ class TelegramBotService:
         if cmd_tok == "/amd":
             return {"action": "RUN", "cli": "amd detail" if args == ["detail"] else "amd"}
 
-        if cmd_tok in ("/approve", "/reject"):
+        if cmd_tok in ("/approve", "/reject", "/be", "/cancel"):
             sub = cmd_tok.lstrip("/")
             return {"action": "RUN", "cli": f"auto {sub} {args[0]}" if args else f"auto {sub}"}
+        if cmd_tok == "/close":
+            if args == ["confirm"]:
+                return {"action": "RUN", "cli": "auto close"}
+            if len(args) == 2 and args[1] == "confirm":
+                return {"action": "RUN", "cli": f"auto close {args[0]}"}
+            tkt_hint = f" {args[0]}" if args and args[0] != "confirm" else ""
+            return {
+                "action": "REPLY",
+                "text": (
+                    f"Konfirmasi diperlukan untuk menutup posisi scanner. Kirim:\n"
+                    f"/close{tkt_hint} confirm"
+                ),
+            }
         if cmd_tok == "/loose":
             return {"action": "RUN", "cli": f"auto loose {args[0]}" if args and args[0] in ("on", "off") else "auto loose"}
 
@@ -968,8 +1105,21 @@ class TelegramBotService:
                 }
             if sub in ("status", "positions", "orders", "risk", "journal", "dryrun", "demo", "semi", "off"):
                 return {"action": "RUN", "cli": f"auto {sub}"}
-            if sub in ("approve", "reject"):
+            if sub in ("approve", "reject", "be", "cancel"):
                 return {"action": "RUN", "cli": f"auto {sub} {args[1]}" if len(args) > 1 else f"auto {sub}"}
+            if sub == "close":
+                if args[1:] == ["confirm"]:
+                    return {"action": "RUN", "cli": "auto close"}
+                if len(args) == 3 and args[2] == "confirm":
+                    return {"action": "RUN", "cli": f"auto close {args[1]}"}
+                tkt_hint = f" {args[1]}" if len(args) > 1 and args[1] != "confirm" else ""
+                return {
+                    "action": "REPLY",
+                    "text": (
+                        f"Konfirmasi diperlukan untuk menutup posisi scanner. Kirim:\n"
+                        f"/auto close{tkt_hint} confirm"
+                    ),
+                }
             if sub == "loose":
                 return {"action": "RUN", "cli": f"auto loose {args[1]}" if len(args) > 1 and args[1] in ("on", "off") else "auto loose"}
             if sub == "emergency":
@@ -1055,6 +1205,7 @@ class TelegramBotService:
             "queue_size": self._send_queue.qsize(),
             "notify_execution": bool(cfg.get("TELEGRAM_NOTIFY_EXECUTION", True)),
             "notify_dry_run": bool(cfg.get("TELEGRAM_NOTIFY_DRY_RUN", False)),
+            "notify_news": bool(cfg.get("TELEGRAM_NOTIFY_NEWS", True)),
             "last_send_ok_at": self._last_send_ok_at or "-",
             "last_error": self._last_error or "-",
         }
@@ -1071,7 +1222,7 @@ class TelegramBotService:
             f"Allowed Chat ID  : {cids}",
             f"Polling 2-Arah   : {'AKTIF' if st['polling_active'] else ('SIAP' if st['polling_enabled'] else 'NONAKTIF')}",
             f"Sender Queue     : {'AKTIF' if st['sender_active'] else 'STANDBY'} (antrean: {st['queue_size']})",
-            f"Notify Execution : {'ON' if st['notify_execution'] else 'OFF'} | Dry-Run Notify: {'ON' if st['notify_dry_run'] else 'OFF'}",
+            f"Notify Execution : {'ON' if st['notify_execution'] else 'OFF'} | Dry-Run Notify: {'ON' if st['notify_dry_run'] else 'OFF'} | News Alert: {'ON' if st['notify_news'] else 'OFF'}",
             f"Last Send OK     : {st['last_send_ok_at']}",
             f"Last Error       : {st['last_error']}",
             "=" * 64,

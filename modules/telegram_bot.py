@@ -62,49 +62,49 @@ _TELEGRAM_BOT_COMMANDS: List[Dict[str, str]] = [
 ]
 
 _TELEGRAM_HELP_TEXT = (
-    "XAUUSD SMC Auto Bot — Daftar Perintah & Fungsinya:\n\n"
-    "[ANALYSIS & SCAN]\n"
-    "/scan — Scan zona SMC (bisa: /scan detail|smc|snr|all)\n"
-    "/scan_detail — Scan SMC detail & audit lengkap\n"
-    "/snr — Scan SNR independen (atau /snr detail)\n"
+    "<b>🤖 XAUUSD SMC Auto Bot — Daftar Perintah</b>\n\n"
+    "<b>📊 Analysis &amp; Scan</b>\n"
+    "/scan — Scan zona SMC (<code>detail|smc|snr|all</code>)\n"
+    "/scan_detail — Scan SMC detail &amp; audit lengkap\n"
+    "/snr — Scan SNR independen (<code>/snr detail</code>)\n"
     "/snr_detail — Scan SNR detail (22 bagian audit)\n"
     "/scan_all — Scan gabungan SMC + SNR\n"
     "/scan_all_detail — Scan gabungan SMC + SNR detail\n"
-    "/zona — Cek zona Supply & Demand SMC aktif\n"
+    "/zona — Cek zona Supply &amp; Demand SMC aktif\n"
     "/diag — Diagnostik filter dan zona SMC\n"
     "/refresh — Perbarui analisa scanner market terkini\n\n"
-    "[MONITORING (1 SIKLUS)]\n"
-    "/pantau — Unified Monitor 1 siklus (SMC+SNR+Auto)\n"
-    "/pantau_detail — Unified Monitor 1 siklus detail\n"
-    "/pantau_smc — Monitor SMC 1 siklus (atau /pantau_smc detail)\n"
-    "/pantau_snr — Monitor SNR 1 siklus (atau /pantau_snr detail)\n\n"
-    "[AUTO TRADING]\n"
-    "/status — Status monitor & evaluasi zona auto trading\n"
-    "/positions — Daftar posisi terbuka MT5 (Scanner vs Manual)\n"
-    "/orders — Daftar pending order aktif MT5\n"
-    "/risk — Audit risiko, exposure & kuota harian\n"
+    "<b>📡 Monitoring (1 Siklus)</b>\n"
+    "/pantau — Unified Monitor (SMC + SNR + Auto)\n"
+    "/pantau_detail — Unified Monitor detail\n"
+    "/pantau_smc — Monitor SMC (<code>/pantau_smc detail</code>)\n"
+    "/pantau_snr — Monitor SNR (<code>/pantau_snr detail</code>)\n\n"
+    "<b>⚙️ Auto Trading</b>\n"
+    "/status — Status monitor &amp; evaluasi zona\n"
+    "/positions — Posisi terbuka MT5 (Scanner vs Manual)\n"
+    "/orders — Pending order aktif MT5\n"
+    "/risk — Audit risiko, exposure &amp; kuota harian\n"
     "/journal — Analitik jurnal eksekusi auto trading\n"
-    "/dryrun — Aktifkan mode simulasi DRY_RUN tanpa kirim order\n"
-    "/demo — Aktifkan mode FULL_AUTO pada akun DEMO\n"
-    "/semi — Aktifkan mode SEMI_AUTO (perlu persetujuan)\n"
-    "/approve — Setujui setup antrean SEMI_AUTO (/approve [id])\n"
-    "/reject — Tolak setup antrean SEMI_AUTO (/reject [id])\n"
-    "/loose — Cek atau ubah mode loose (/loose [on|off])\n"
-    "/off — Matikan auto trading & cancel pending scanner\n"
-    "/emergency — Stop eksekusi darurat & cancel pending scanner\n"
-    "  (Tambahkan /emergency close confirm untuk + tutup posisi scanner)\n\n"
-    "[MARKET & UTILITY]\n"
-    "/news — Kalender ekonomi AS & berita emas (/news detail|refresh)\n"
-    "/amd — Sesi trading & fase PO3/AMD (/amd detail)\n"
-    "/audit — Audit akun MT5, pending order & ADR\n"
+    "/dryrun — Mode simulasi DRY_RUN (tanpa kirim order)\n"
+    "/demo — Mode FULL_AUTO pada akun DEMO\n"
+    "/semi — Mode SEMI_AUTO (perlu persetujuan)\n"
+    "/approve — Setujui setup antrean (<code>/approve [id]</code>)\n"
+    "/reject — Tolak setup antrean (<code>/reject [id]</code>)\n"
+    "/loose — Cek/ubah mode loose (<code>/loose [on|off]</code>)\n"
+    "/off — Matikan auto trading &amp; cancel pending\n"
+    "/emergency — Stop darurat &amp; cancel pending\n"
+    "<i>(Tambah <code>/emergency close confirm</code> untuk + tutup posisi scanner)</i>\n\n"
+    "<b>📰 Market &amp; Utility</b>\n"
+    "/news — Kalender AS &amp; berita emas (<code>detail|refresh</code>)\n"
+    "/amd — Sesi trading &amp; fase PO3/AMD (<code>detail</code>)\n"
+    "/audit — Audit akun MT5, pending order &amp; ADR\n"
     "/jurnal — Rekap jurnal sinyal XAUUSD\n"
-    "/sinyal — Cek status sinyal & zona tersimpan\n"
-    "/chart — Cek status MT5 Chart Overlay\n"
-    "/ambil — Tandai sinyal jurnal diambil (/ambil <no>)\n"
-    "/skip — Batalkan tanda diambil di jurnal (/skip <no>)\n"
+    "/sinyal — Status sinyal &amp; zona tersimpan\n"
+    "/chart — Status MT5 Chart Overlay\n"
+    "/ambil — Tandai sinyal diambil (<code>/ambil &lt;no&gt;</code>)\n"
+    "/skip — Batalkan tanda diambil (<code>/skip &lt;no&gt;</code>)\n"
     "/id — Cek Chat ID Telegram Anda\n"
-    "/help — Tampilkan daftar perintah & fungsinya ini\n\n"
-    "Keamanan: Aktivasi akun REAL ('auto real' / 'auto on') wajib lewat CLI lokal."
+    "/help — Tampilkan daftar perintah ini\n\n"
+    "🔒 <i>Keamanan: Aktivasi akun REAL (<code>auto real</code> / <code>auto on</code>) wajib lewat CLI lokal.</i>"
 )
 
 
@@ -172,13 +172,114 @@ def _redact_token_text(msg: str, token: str) -> str:
     return txt
 
 
+_DIVIDER_RE = re.compile(r"^[\s=\-─═_]{6,}$")
+_KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9 _/\-\.\(\)#]{1,36}?)\s+:\s+(.+)$")
+_SECTION_HEADER_RE = re.compile(r"^(\[[A-Za-z0-9 _/+\-]+\]|[A-Z0-9 _/+\-]{3,40}:)$")
+_STATUS_TAG_RE = re.compile(r"(\[(?:ERROR|GAGAL|DITOLAK|DISCONNECTED|BERHASIL|AKTIF|NONAKTIF|OK|WAIT|BLOCKED|WARNING|PERINGATAN)\])")
+_HTML_TAG_RE = re.compile(r"</?(?:b|i|code|pre|u|s|a)(?:\s+[^>]*)?>")
+
+
+def _strip_html_tags(text: str) -> str:
+    """Hilangkan tag HTML sederhana Telegram untuk fallback plain-text."""
+    return html.unescape(_HTML_TAG_RE.sub("", str(text or "")))
+
+
+def format_cli_output_for_telegram(text: str) -> str:
+    """Rapikan output CLI agar mudah dibaca di Telegram (mobile & desktop) dengan HTML ringan."""
+    clean = strip_ansi_codes(text).strip()
+    if not clean:
+        return ""
+
+    raw_lines = clean.splitlines()
+    out_lines: List[str] = []
+    n = len(raw_lines)
+    i = 0
+
+    while i < n:
+        line = raw_lines[i].rstrip()
+        stripped = line.strip()
+
+        # 1) Banner 3-baris: divider + judul + divider
+        if (
+            _DIVIDER_RE.match(stripped)
+            and i + 2 < n
+            and raw_lines[i + 1].strip()
+            and not _DIVIDER_RE.match(raw_lines[i + 1].strip())
+            and _DIVIDER_RE.match(raw_lines[i + 2].strip())
+        ):
+            title = html.escape(raw_lines[i + 1].strip(), quote=False)
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            out_lines.append(f"<b>📌 {title}</b>")
+            i += 3
+            continue
+
+        # 2) Garis pemisah panjang (==== / ----)
+        if _DIVIDER_RE.match(stripped):
+            if not out_lines or i == n - 1:
+                i += 1
+                continue
+            if out_lines[-1] not in ("", "────────────"):
+                out_lines.append("────────────")
+            i += 1
+            continue
+
+        # 3) Baris kosong (maksimal 1 berturut-turut)
+        if not stripped:
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            i += 1
+            continue
+
+        # 4) Pasangan Key : Value dengan spasi padding
+        kv_match = _KV_RE.match(stripped)
+        if kv_match:
+            key_raw = kv_match.group(1).strip()
+            val_raw = kv_match.group(2).strip()
+            if key_raw.lower() not in ("http", "https"):
+                key_esc = html.escape(key_raw, quote=False)
+                val_esc = html.escape(val_raw, quote=False)
+                val_esc = _STATUS_TAG_RE.sub(r"<b>\1</b>", val_esc)
+                out_lines.append(f"• <b>{key_esc}:</b> {val_esc}")
+                i += 1
+                continue
+
+        # 5) Sub-header / judul seksi
+        if _SECTION_HEADER_RE.match(stripped):
+            hdr_esc = html.escape(stripped, quote=False)
+            out_lines.append(f"<b>{hdr_esc}</b>")
+            i += 1
+            continue
+
+        # 6) Bullet dash "- item" -> "• item"
+        if stripped.startswith("- "):
+            item_esc = html.escape(stripped[2:].strip(), quote=False)
+            item_esc = _STATUS_TAG_RE.sub(r"<b>\1</b>", item_esc)
+            out_lines.append(f"• {item_esc}")
+            i += 1
+            continue
+
+        # 7) Baris biasa (pertahankan indentasi ringan jika ada, tapi rapikan spasi berlebih)
+        escaped = html.escape(stripped, quote=False)
+        escaped = _STATUS_TAG_RE.sub(r"<b>\1</b>", escaped)
+        out_lines.append(escaped)
+        i += 1
+
+    while out_lines and out_lines[-1] in ("", "────────────"):
+        out_lines.pop()
+    while out_lines and out_lines[0] in ("", "────────────"):
+        out_lines.pop(0)
+
+    return "\n".join(out_lines)
+
+
 def format_execution_notification(
     exec_result: Dict[str, Any],
     validation_result: Dict[str, Any],
     acc_info: Optional[Dict[str, Any]] = None,
     is_scale_in: bool = False,
 ) -> str:
-    """Format ringkas hasil eksekusi order terverifikasi broker untuk Telegram."""
+    """Format ringkas hasil eksekusi order terverifikasi broker untuk Telegram (HTML)."""
     ex = exec_result or {}
     val = validation_result or {}
     acc = acc_info or {}
@@ -231,31 +332,39 @@ def format_execution_notification(
     actual_rr = ex.get("actual_rr") or plan.get("rr") or 0.0
 
     ticket = ex.get("position_ticket") or ex.get("order_ticket") or "-"
-    acc_mode = str(acc.get("account_mode") or "UNKNOWN").upper()
-    cur = str(acc.get("currency") or "UNIT")
-    z_tf = str(zone.get("timeframe") or "-")
-    z_grade = str(zone.get("grade") or "-")
+    setup_id = html.escape(str(ex.get("setup_id") or val.get("setup_id") or "-"), quote=False)
+    acc_mode = html.escape(str(acc.get("account_mode") or "UNKNOWN").upper(), quote=False)
+    cur = html.escape(str(acc.get("currency") or "UNIT"), quote=False)
+    z_tf = html.escape(str(zone.get("timeframe") or "-"), quote=False)
+    z_grade = html.escape(str(zone.get("grade") or "-"), quote=False)
     try:
         z_score = f"{float(zone.get('score') or 0.0):.1f}"
     except (TypeError, ValueError):
         z_score = "-"
-    trig = str(triggers.get("primary_trigger") or "-")
+    trig = html.escape(str(triggers.get("primary_trigger") or "-"), quote=False)
+    sym_esc = html.escape(symbol, quote=False)
+    mode_esc = html.escape(entry_mode, quote=False)
 
     lines = [
-        header,
-        f"Symbol    : {symbol} ({acc_mode} | {cur})",
-        f"Ticket    : #{ticket} | Setup: {ex.get('setup_id') or val.get('setup_id') or '-'}",
-        f"Entry     : {float(entry_px):.2f} | SL: {float(sl_px):.2f} | TP: {float(tp_px):.2f}",
-        f"Lot       : {float(lot_act):.2f} (Target: {float(target_lot):.2f}) | RR: 1:{float(actual_rr):.2f}",
-        f"Zona      : {z_tf} Grade {z_grade} (Score {z_score}) | Mode: {entry_mode}",
-        f"Trigger   : {trig}",
+        f"<b>{html.escape(header, quote=False)}</b>",
+        f"<code>{sym_esc}</code> · {acc_mode} ({cur}) · <code>#{html.escape(str(ticket), quote=False)}</code>",
+        "",
+        "<b>📊 Detail Order</b>",
+        f"• <b>Entry:</b> <code>{float(entry_px):.2f}</code>",
+        f"• <b>SL:</b> <code>{float(sl_px):.2f}</code>  |  <b>TP:</b> <code>{float(tp_px):.2f}</code>",
+        f"• <b>Lot:</b> <code>{float(lot_act):.2f}</code> (Target: <code>{float(target_lot):.2f}</code>)  |  <b>RR:</b> <code>1:{float(actual_rr):.2f}</code>",
+        "",
+        "<b>🎯 Zona &amp; Trigger</b>",
+        f"• <b>Zona:</b> {z_tf} Grade {z_grade} (Score <code>{z_score}</code>)",
+        f"• <b>Mode:</b> {mode_esc}  |  <b>Trigger:</b> {trig}",
+        f"• <b>Setup:</b> <code>{setup_id}</code>",
     ]
     if not is_sim:
         lines.append(
-            f"Broker    : retcode={ex.get('retcode', '-')} | Slip={float(ex.get('slippage') or 0.0):.2f} | Latency={float(ex.get('latency_ms') or 0.0):.1f} ms"
+            f"<i>Broker: retcode={html.escape(str(ex.get('retcode', '-')), quote=False)} | Slip={float(ex.get('slippage') or 0.0):.2f} | {float(ex.get('latency_ms') or 0.0):.1f} ms</i>"
         )
     else:
-        lines.append(f"Latency   : {float(ex.get('latency_ms') or 0.0):.1f} ms")
+        lines.append(f"<i>Latency: {float(ex.get('latency_ms') or 0.0):.1f} ms</i>")
     return "\n".join(lines)
 
 
@@ -266,7 +375,7 @@ def format_pending_cancelled_notification(
     order_info: Optional[Dict[str, Any]] = None,
     cancel_result: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Format ringkas pembatalan pending order scanner untuk Telegram."""
+    """Format ringkas pembatalan pending order scanner untuk Telegram (HTML)."""
     oi = order_info or {}
     cr = cancel_result or {}
     o_type = oi.get("type")
@@ -277,20 +386,21 @@ def format_pending_cancelled_notification(
     else:
         type_lbl = "PENDING ORDER"
 
+    sym_esc = html.escape(str(symbol or oi.get("symbol") or "XAUUSDc"), quote=False)
+    reason_esc = html.escape(str(reason or cr.get("reason") or "CANCELLED"), quote=False)
+
     lines = [
-        f"🚫 PENDING ORDER DIBATALKAN ({type_lbl})",
-        f"Symbol    : {symbol or oi.get('symbol') or 'XAUUSDc'}",
-        f"Ticket    : #{ticket}",
+        f"<b>🚫 PENDING ORDER DIBATALKAN ({type_lbl})</b>",
+        f"<code>{sym_esc}</code> · <code>#{ticket}</code>",
+        "",
     ]
     if oi.get("price_open"):
         vol = float(oi.get("volume") or 0.0)
-        lines.append(
-            f"Detail    : {vol:.2f} lot @ {float(oi.get('price_open') or 0.0):.2f} | "
-            f"SL {float(oi.get('sl') or 0.0):.2f} | TP {float(oi.get('tp') or 0.0):.2f}"
-        )
-    lines.append(f"Alasan    : {reason or cr.get('reason') or 'CANCELLED'}")
+        lines.append(f"• <b>Detail:</b> <code>{vol:.2f}</code> lot @ <code>{float(oi.get('price_open') or 0.0):.2f}</code>")
+        lines.append(f"• <b>SL / TP:</b> <code>{float(oi.get('sl') or 0.0):.2f}</code> / <code>{float(oi.get('tp') or 0.0):.2f}</code>")
+    lines.append(f"• <b>Alasan:</b> <code>{reason_esc}</code>")
     if cr.get("retcode") is not None:
-        lines.append(f"Broker    : retcode={cr.get('retcode')}")
+        lines.append(f"<i>Broker: retcode={html.escape(str(cr.get('retcode')), quote=False)}</i>")
     return "\n".join(lines)
 
 
@@ -500,11 +610,14 @@ class TelegramBotService:
             for chunk in chunks:
                 payload: Dict[str, Any] = {"chat_id": cid, "text": chunk}
                 if use_html:
-                    payload["text"] = f"<pre>{html.escape(chunk)}</pre>"
                     payload["parse_mode"] = "HTML"
                 res = self._api_call("sendMessage", payload=payload, timeout=timeout)
                 if not res["ok"] and use_html and res.get("status_code") == 400:
-                    res = self._api_call("sendMessage", payload={"chat_id": cid, "text": chunk}, timeout=timeout)
+                    res = self._api_call(
+                        "sendMessage",
+                        payload={"chat_id": cid, "text": _strip_html_tags(chunk)},
+                        timeout=timeout,
+                    )
                 last_res = res
                 if not res["ok"]:
                     cid_ok = False
@@ -558,7 +671,7 @@ class TelegramBotService:
             return False
 
         msg = format_execution_notification(ex, validation_result, acc_info=acc_info, is_scale_in=is_scale_in)
-        return self.send_async(msg)
+        return self.send_async(msg, use_html=True)
 
     def notify_pending_cancelled(
         self,
@@ -588,7 +701,7 @@ class TelegramBotService:
             order_info=order_info,
             cancel_result=cr,
         )
-        return self.send_async(msg)
+        return self.send_async(msg, use_html=True)
 
     # -------------------------------------------------------------------------
     # INBOUND 2-WAY POLLING & COMMAND DISPATCH
@@ -698,8 +811,8 @@ class TelegramBotService:
                 _catat_error("telegram_poll_loop", exc)
                 self._stop_event.wait(timeout=2.0)
 
-    def _reply(self, chat_id: str, text: str) -> str:
-        self.send_message_sync(text, chat_id=chat_id)
+    def _reply(self, chat_id: str, text: str, use_html: bool = False) -> str:
+        self.send_message_sync(text, chat_id=chat_id, use_html=use_html)
         return text
 
     def process_update(self, update: Dict[str, Any]) -> Optional[str]:
@@ -749,7 +862,11 @@ class TelegramBotService:
             if chat_id in allowed:
                 return self._reply(
                     chat_id,
-                    f"Bot XAUUSD SMC aktif & terotorisasi untuk Chat ID {chat_id}.\nKetik /help untuk daftar perintah.",
+                    f"<b>🤖 Bot XAUUSD SMC Aktif</b>\n"
+                    f"• <b>Status:</b> Terotorisasi\n"
+                    f"• <b>Chat ID:</b> <code>{html.escape(chat_id, quote=False)}</code>\n\n"
+                    f"Ketik /help untuk melihat daftar perintah.",
+                    use_html=True,
                 )
             return None
 
@@ -766,7 +883,7 @@ class TelegramBotService:
             return None
 
         if cmd_tok in ("/help", "/menu"):
-            return self._reply(chat_id, _TELEGRAM_HELP_TEXT)
+            return self._reply(chat_id, _TELEGRAM_HELP_TEXT, use_html=True)
 
         routed = self._resolve_authorized_command(cmd_tok, args)
         if routed["action"] == "REPLY":
@@ -776,11 +893,14 @@ class TelegramBotService:
             self._send_typing(chat_id)
             try:
                 res = self._run_command(routed["cli"])
-                out = strip_ansi_codes((res or {}).get("output") or "(tidak ada output)")
+                raw_out = (res or {}).get("output") or "(tidak ada output)"
+                out = format_cli_output_for_telegram(raw_out) or "(tidak ada output)"
             except Exception as exc:
                 _catat_error("telegram_run_command", exc)
-                out = f"[ERROR] Gagal menjalankan '{routed['cli']}': {exc}"
-            return self._reply(chat_id, out)
+                err_esc = html.escape(str(exc), quote=False)
+                cli_esc = html.escape(str(routed["cli"]), quote=False)
+                out = f"<b>❌ [ERROR]</b> Gagal menjalankan <code>{cli_esc}</code>:\n<code>{err_esc}</code>"
+            return self._reply(chat_id, out, use_html=True)
 
         return self._reply(chat_id, "Perintah tidak dikenali. Ketik /help untuk melihat daftar perintah.")
 

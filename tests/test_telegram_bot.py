@@ -29,6 +29,7 @@ from modules.execution_state import (
 )
 from modules.telegram_bot import (
     TelegramBotService,
+    format_cli_output_for_telegram,
     format_execution_notification,
     format_pending_cancelled_notification,
     handle_telegram_cli_command,
@@ -561,6 +562,45 @@ class TestTelegramBotIntegration(unittest.TestCase):
             self.assertIn("boom test", reply)
         finally:
             err_bot.stop(timeout=1.0)
+
+    def test_11_telegram_html_formatting_and_fallback(self):
+        raw_cli = (
+            "\x1b[36m====================================================\x1b[0m\n"
+            "       AUDIT RISIKO & KUOTA HARIAN\n"
+            "====================================================\n"
+            "Account Mode     : DEMO & <TEST>\n"
+            "MT5 Status       : [DISCONNECTED]\n"
+            "- Baris bullet satu\n"
+            "====================================================\n"
+        )
+        formatted = format_cli_output_for_telegram(raw_cli)
+        self.assertIn("<b>📌 AUDIT RISIKO &amp; KUOTA HARIAN</b>", formatted)
+        self.assertIn("• <b>Account Mode:</b> DEMO &amp; &lt;TEST&gt;", formatted)
+        self.assertIn("• <b>MT5 Status:</b> <b>[DISCONNECTED]</b>", formatted)
+        self.assertIn("• Baris bullet satu", formatted)
+        self.assertNotIn("====", formatted)
+        self.assertNotIn("\x1b[", formatted)
+
+        # HTML parse_mode sent and HTTP 400 falls back to plain text without HTML tags
+        class FallbackHTTPClient(MockHTTPClient):
+            def post(self, url: str, json: Dict[str, Any] = None, timeout: float = 10.0):
+                if url.endswith("/sendMessage") and (json or {}).get("parse_mode") == "HTML":
+                    self.calls.append({"url": url, "json": dict(json or {}), "timeout": timeout})
+                    return MockHTTPResponse(400, {"ok": False, "description": "Bad Request: can't parse entities"})
+                return super().post(url, json=json, timeout=timeout)
+
+        fb_http = FallbackHTTPClient()
+        fb_bot = TelegramBotService(cfg_loader=lambda: dict(self.cfg_state), http_client=fb_http)
+        try:
+            res = fb_bot.send_message_sync("<b>Halo</b> &amp; <code>123</code>", chat_id="123456789", use_html=True)
+            self.assertTrue(res["ok"])
+            send_calls = [c for c in fb_http.calls if c["url"].endswith("/sendMessage")]
+            self.assertEqual(len(send_calls), 2)
+            self.assertEqual(send_calls[0]["json"].get("parse_mode"), "HTML")
+            self.assertNotIn("parse_mode", send_calls[1]["json"])
+            self.assertEqual(send_calls[1]["json"]["text"], "Halo & 123")
+        finally:
+            fb_bot.stop(timeout=1.0)
 
 
 if __name__ == "__main__":

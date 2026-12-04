@@ -21,6 +21,7 @@ if ROOT_DIR not in sys.path:
 from modules.mt5_chart_overlay import (
     _to_mt5_epoch,
     build_overlay_rows,
+    build_overlay_rows_with_counts,
     export_mt5_chart_overlay,
     get_overlay_status_text,
     install_mql5_indicator,
@@ -405,6 +406,201 @@ class TestMT5ChartOverlay(unittest.TestCase):
         self.assertNotIn("SUPPLY_WRONG_SIDE_BELOW_PRICE", ids)
         self.assertNotIn("SNR_SUP_WRONG_ABOVE", ids)
         self.assertNotIn("SNR_RES_WRONG_BELOW", ids)
+
+    def test_snr_ranked_zones_resistance_and_support_exported(self):
+        snr_result = {
+            "scan_result": {
+                "bid": 3742.14,
+                "ranked_zones": {
+                    "active_resistances": [
+                        {
+                            "zone_id": "SNR_R1_H1_3773",
+                            "timeframe": "H1",
+                            "zone_type": "RESISTANCE",
+                            "low": 3772.00,
+                            "high": 3778.00,
+                            "score": 84.0,
+                            "grade": "A",
+                            "freshness": "FRESH",
+                            "lifecycle_status": "ACTIVE",
+                        }
+                    ],
+                    "active_supports": [
+                        {
+                            "zone_id": "SNR_S1_M15_3715",
+                            "timeframe": "M15",
+                            "zone_type": "SUPPORT",
+                            "low": 3714.00,
+                            "high": 3718.00,
+                            "score": 76.0,
+                            "grade": "B",
+                            "freshness": "FRESH",
+                            "lifecycle_status": "ACTIVE",
+                        }
+                    ],
+                },
+            }
+        }
+        rows, counts = build_overlay_rows_with_counts(snr_result=snr_result, symbol="XAUUSDc")
+        self.assertEqual(counts["snr"], 2)
+        ids = [ln.split("\t")[1] for ln in rows[1:]]
+        self.assertIn("SNR_R1_H1_3773", ids)
+        self.assertIn("SNR_S1_M15_3715", ids)
+
+    def test_export_retains_unbroken_zones_and_plans_until_invalidated_or_breached(self):
+        scan1 = {
+            "symbol": "XAUUSDc",
+            "current_price": 3700.0,
+            "htf_context": {"H4": "BULLISH", "H1": "BULLISH"},
+            "active_zones": [
+                {
+                    "zone_id": "SMC_DEMAND_KEEP",
+                    "timeframe": "M15",
+                    "zone_type": "DEMAND",
+                    "price_low": 3680.0,
+                    "price_high": 3685.0,
+                    "score": 82.0,
+                    "grade": "A",
+                    "freshness": "FRESH",
+                    "is_valid": True,
+                    "is_broken": False,
+                },
+                {
+                    "zone_id": "SMC_DEMAND_TO_REJECT",
+                    "timeframe": "M15",
+                    "zone_type": "DEMAND",
+                    "price_low": 3670.0,
+                    "price_high": 3674.0,
+                    "score": 78.0,
+                    "grade": "A",
+                    "freshness": "FRESH",
+                    "is_valid": True,
+                    "is_broken": False,
+                },
+            ],
+        }
+        impulse1 = {
+            "detected": True,
+            "direction": "SELL",
+            "pullback_zone": {
+                "zone_id": "IMP_M15_SELL_TEST",
+                "timeframe": "M15",
+                "zone_type": "SUPPLY",
+                "price_low": 3710.0,
+                "price_high": 3715.0,
+                "midpoint": 3712.5,
+                "score": 80.0,
+                "grade": "A",
+                "freshness": "FRESH",
+                "zone_relevance": "ACTIVE",
+                "is_valid": True,
+                "is_broken": False,
+                "source": "IMPULSE",
+                "is_impulse_follow": True,
+                "fvg_confirmation": {
+                    "type": "BEARISH_FVG",
+                    "price_low": 3710.0,
+                    "price_high": 3715.0,
+                    "status": "UNTOUCHED",
+                },
+            },
+        }
+        dec1 = {
+            "plan": {
+                "direction": "SELL",
+                "zone_id": "IMP_M15_SELL_TEST",
+                "zone_timeframe": "M15",
+                "source": "IMPULSE",
+                "entry": 3712.5,
+                "sl": 3717.0,
+                "tp1": 3702.0,
+            }
+        }
+        snr1 = {
+            "scan_result": {
+                "bid": 3700.0,
+                "ranked_zones": {
+                    "active_supports": [
+                        {
+                            "zone_id": "SNR_SUP_KEEP",
+                            "timeframe": "H1",
+                            "zone_type": "SUPPORT",
+                            "low": 3688.0,
+                            "high": 3692.0,
+                            "score": 80.0,
+                            "grade": "A",
+                            "freshness": "FRESH",
+                            "lifecycle_status": "ACTIVE",
+                        }
+                    ]
+                },
+            }
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = os.path.join(tmp, "xauusd_zones_overlay.tsv")
+            # 1) Initial export writes SMC, Impulse Supply + Bearish FVG, SNR Support, and Plan
+            res1 = export_mt5_chart_overlay(
+                scan_result=scan1,
+                decision=dec1,
+                snr_result=snr1,
+                symbol="XAUUSDc",
+                output_paths=[out_file],
+                force=True,
+                silent=False,
+                impulse_info=impulse1,
+            )
+            self.assertEqual(res1["counts"], {"smc": 3, "snr": 1, "fvg": 1, "plan": 1})
+
+            # 2) Next cycle omits impulse_info, decision plan, and SMC_DEMAND_KEEP (e.g., partial scan),
+            #    while live price 3704.0 has NOT breached any of them -> all unbroken objects RETAINED!
+            scan2 = {"symbol": "XAUUSDc", "current_price": 3704.0, "htf_context": {"H4": "BULLISH", "H1": "BULLISH"}}
+            res2 = export_mt5_chart_overlay(
+                scan_result=scan2,
+                decision=None,
+                snr_result=None,
+                symbol="XAUUSDc",
+                output_paths=[out_file],
+                force=True,
+                silent=False,
+                impulse_info=None,
+            )
+            self.assertEqual(res2["counts"], {"smc": 3, "snr": 1, "fvg": 1, "plan": 1})
+            with open(out_file, "r", encoding="utf-8") as fh:
+                txt2 = fh.read()
+            self.assertIn("IMP_M15_SELL_TEST", txt2)
+            self.assertIn("FVG_IMP_M15_SELL_TEST", txt2)
+            self.assertIn("SMC_DEMAND_KEEP", txt2)
+            self.assertIn("SNR_SUP_KEEP", txt2)
+            self.assertIn("PLAN_ENTRY_IMP_M15_SELL_TEST", txt2)
+
+            # 3) Live price breaches IMP_M15_SELL_TEST (3718.0 > 3715.0 & > SL 3717.0) AND SMC_DEMAND_TO_REJECT is explicitly rejected ->
+            #    breached/invalidated objects REMOVED, while still-unbroken SMC_DEMAND_KEEP & SNR_SUP_KEEP remain!
+            scan3 = {
+                "symbol": "XAUUSDc",
+                "current_price": 3718.0,
+                "htf_context": {"H4": "BULLISH", "H1": "BULLISH"},
+                "rejected_zones": [{"zone_id": "SMC_DEMAND_TO_REJECT"}],
+            }
+            res3 = export_mt5_chart_overlay(
+                scan_result=scan3,
+                decision=None,
+                snr_result=None,
+                symbol="XAUUSDc",
+                output_paths=[out_file],
+                force=True,
+                silent=False,
+                impulse_info=None,
+            )
+            self.assertEqual(res3["counts"], {"smc": 1, "snr": 1, "fvg": 0, "plan": 0})
+            with open(out_file, "r", encoding="utf-8") as fh:
+                txt3 = fh.read()
+            self.assertNotIn("IMP_M15_SELL_TEST", txt3)
+            self.assertNotIn("FVG_IMP_M15_SELL_TEST", txt3)
+            self.assertNotIn("SMC_DEMAND_TO_REJECT", txt3)
+            self.assertNotIn("PLAN_ENTRY_IMP_M15_SELL_TEST", txt3)
+            self.assertIn("SMC_DEMAND_KEEP", txt3)
+            self.assertIn("SNR_SUP_KEEP", txt3)
 
 
 if __name__ == "__main__":

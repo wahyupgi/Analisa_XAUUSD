@@ -69,14 +69,15 @@ ALERT_THRESHOLDS = {
     "caution_min": 30,                    # T-30: CAUTION
     "high_alert_min": 15,                 # T-15: HIGH ALERT
     "imminent_min": 5,                    # T-5 : RELEASE IMMINENT
+    "final_min": 2,                       # T-2 : FINAL WARNING sebelum rilis
     "post_release_min": 30,               # T+0..T+30: POST-RELEASE VOLATILITY
-    "min_poll_interval_sec": 30,          # jangan panggil API setiap tick
+    "min_poll_interval_sec": 15,          # interval cek kalender cepat agar pra-rilis tidak telat
     "post_release_poll_interval_sec": 60, # refresh actual/revisi pasca rilis
-    "gold_news_poll_interval_sec": 180,   # throttle evaluasi polling headline emas
+    "gold_news_poll_interval_sec": 45,    # throttle evaluasi polling headline emas
 }
 
 # Konfigurasi Gold Market News (terpisah dari kalender ekonomi; tanpa scraping ilegal)
-GOLD_NEWS_TTL = 300                       # 5 menit untuk refresh headline
+GOLD_NEWS_TTL = 60                        # 60 detik untuk refresh headline breaking emas
 GOLD_NEWS_MAX_STALE_SECONDS = 6 * 3600    # batas keras stale cache headline
 GOLD_NEWS_MAX_AGE_HOURS = 72              # filter artikel lebih lama dari 72 jam
 GOLD_NEWS_ALERT_MAX_AGE_HOURS = 6         # alert monitor hanya untuk berita baru (<=6 jam)
@@ -2586,14 +2587,17 @@ class NewsAlertEngine:
         dt = datetime.fromisoformat(ev["dt_utc"])
         delta_min = (dt - now).total_seconds() / 60.0
         th = self.thresholds
+        final_min = th.get("final_min", 2)
         if th["caution_min"] < delta_min <= th["upcoming_min"]:
             return "T60_UPCOMING", "UPCOMING", delta_min
         if th["high_alert_min"] < delta_min <= th["caution_min"]:
             return "T30_CAUTION", "CAUTION", delta_min
         if th["imminent_min"] < delta_min <= th["high_alert_min"]:
             return "T15_HIGH_ALERT", "HIGH ALERT", delta_min
-        if 0 < delta_min <= th["imminent_min"]:
+        if final_min < delta_min <= th["imminent_min"]:
             return "T5_IMMINENT", "RELEASE IMMINENT", delta_min
+        if 0 < delta_min <= final_min:
+            return "T2_FINAL_WARNING", "FINAL WARNING", delta_min
         if -th["post_release_min"] <= delta_min <= 0:
             if ev.get("actual") is not None:
                 return "POST_ACTUAL", "POST-RELEASE UPDATE", delta_min
@@ -2850,8 +2854,18 @@ class NewsAlertEngine:
             }
 
         self._last_unavail_msg = None
-        risk = news_risk(st, now)
-        nxt = _next_event(st, now)
+        events_all = list(st.get("events") or [])
+        if state is None:
+            try:
+                ff_extra = _collect_ff_supplement_events(events_all)
+                if ff_extra:
+                    events_all.extend(ff_extra)
+            except Exception:
+                pass
+        st_eff = dict(st, events=events_all) if len(events_all) != len(st.get("events") or []) else st
+
+        risk = news_risk(st_eff, now)
+        nxt = _next_event(st_eff, now)
         stale_sfx = " (STALE)" if status == "STALE" else ""
         if nxt:
             summary = f"NEWS RISK : {risk}{stale_sfx} | NEXT EVENT : {_short(nxt)} ({_wib_str(nxt)}, {_countdown(nxt, now)})"
@@ -2862,17 +2876,17 @@ class NewsAlertEngine:
         active_alerts = []
         active_ids = set()
 
-        for ev in st.get("events", []):
+        for ev in events_all:
             stage_code, stage_label, delta_min = self._stage_for(ev, now)
             if not stage_code:
                 continue
-            # Jangan promosikan cache STALE sebagai verified live alert
-            if status == "STALE":
+            # Izinkan alert pra-rilis (delta_min > 0) tetap terkirim meski cache sedang STALE; hanya tahan pasca-rilis STALE
+            if status == "STALE" and (delta_min is None or delta_min <= 0):
                 continue
             eid = ev["id"]
             active_ids.add(eid)
             sig = (stage_code, ev.get("actual"), ev.get("forecast"), bool(ev.get("revised")))
-            msg = self._format_alert(ev, st, stage_code, stage_label, delta_min)
+            msg = self._format_alert(ev, st_eff, stage_code, stage_label, delta_min)
             active_alerts.append(msg)
             if self._emitted.get(eid) != sig:
                 self._emitted[eid] = sig
@@ -2892,6 +2906,120 @@ class NewsAlertEngine:
             "active_alerts": active_alerts + gold_eval["gold_active_alerts"],
             **gold_eval,
         }
+
+
+_ff_refresh_state = {"refreshing": False, "last_attempt": 0.0}
+_FF_STOP_WORDS = frozenset({"us", "the", "of", "and", "in", "for", "on", "to", "m/m", "y/y", "q/q", "mom", "yoy", "qoq"})
+
+
+def _ff_bg_refresh():
+    try:
+        from modules import analisis_pasar
+        analisis_pasar._ambil_events_berita()
+    except Exception:
+        pass
+    finally:
+        _ff_refresh_state["refreshing"] = False
+
+
+def _collect_ff_supplement_events(existing_events):
+    """
+    Suplemen event High/Medium USD dari cache ForexFactory (`analisis_pasar._CACHE_BERITA`)
+    secara non-blocking dan terdeduplikasi terhadap event resmi FRED/Fed yang sudah ada.
+    """
+    try:
+        from modules import analisis_pasar
+    except Exception:
+        return []
+
+    cache = getattr(analisis_pasar, "_CACHE_BERITA", None)
+    if not isinstance(cache, dict):
+        return []
+
+    cached_events = list(cache.get("events") or [])
+    cache_ts = float(cache.get("waktu") or 0.0)
+    now_epoch = time.time()
+    need_refresh = (not cached_events) or (cache_ts <= 0.0) or ((now_epoch - cache_ts) > 600.0)
+    if need_refresh and (not _ff_refresh_state["refreshing"]) and ((now_epoch - _ff_refresh_state["last_attempt"]) >= 60.0):
+        _ff_refresh_state["refreshing"] = True
+        _ff_refresh_state["last_attempt"] = now_epoch
+        t = threading.Thread(target=_ff_bg_refresh, name="xauusd-ff-news-refresh", daemon=True)
+        t.start()
+
+    parsed_existing = []
+    for ex in (existing_events or []):
+        if not isinstance(ex, dict) or not ex.get("dt_utc"):
+            continue
+        try:
+            dt_ex = datetime.fromisoformat(str(ex["dt_utc"]))
+            if dt_ex.tzinfo is None:
+                dt_ex = dt_ex.replace(tzinfo=timezone.utc)
+            words_ex = {
+                w.strip(".,:;()[]{}")
+                for w in str(ex.get("name") or "").lower().split()
+                if len(w.strip(".,:;()[]{}")) >= 3 and w.strip(".,:;()[]{}") not in _FF_STOP_WORDS
+            }
+            parsed_existing.append((dt_ex, str(ex.get("impact") or "").upper(), words_ex))
+        except Exception:
+            continue
+
+    out = []
+    seen_ids = set()
+    for item in cached_events:
+        if not isinstance(item, dict):
+            continue
+        imp_u = str(item.get("impact") or "").upper()
+        if imp_u not in ("HIGH", "MEDIUM"):
+            continue
+        dt_ff = item.get("dt")
+        if not isinstance(dt_ff, datetime):
+            continue
+        if dt_ff.tzinfo is None:
+            dt_ff = dt_ff.replace(tzinfo=timezone.utc)
+        else:
+            dt_ff = dt_ff.astimezone(timezone.utc)
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+
+        words_ff = {
+            w.strip(".,:;()[]{}")
+            for w in title.lower().split()
+            if len(w.strip(".,:;()[]{}")) >= 3 and w.strip(".,:;()[]{}") not in _FF_STOP_WORDS
+        }
+        dup = False
+        for dt_ex, imp_ex, words_ex in parsed_existing:
+            if abs((dt_ff - dt_ex).total_seconds()) <= 600.0:
+                if (words_ff & words_ex) or (imp_u == "HIGH" and imp_ex == "HIGH"):
+                    dup = True
+                    break
+        if dup:
+            continue
+
+        dt_iso = dt_ff.isoformat()
+        slug = "".join(ch for ch in title.lower() if ch.isalnum())[:16]
+        eid = f"FF|{dt_iso}|{slug}"
+        if eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        out.append({
+            "id": eid,
+            "key": "FF_USD",
+            "event_type": "FF_USD",
+            "name": title,
+            "impact": imp_u,
+            "dt_utc": dt_iso,
+            "unit": "",
+            "forecast": item.get("forecast"),
+            "actual": None,
+            "previous": item.get("previous"),
+            "revised": False,
+            "source": "ForexFactory (USD Calendar)",
+            "official_agency": "ForexFactory",
+            "verification": "VERIFIED",
+            "series": None,
+        })
+    return out
 
 
 _shared_alert_engine = NewsAlertEngine()

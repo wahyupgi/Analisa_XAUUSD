@@ -15,10 +15,51 @@ SHARED_ZONE_STATE_LOCK = threading.RLock()
 # Direktori root project
 _DIR_SCRIPT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP_VERSION = "v2.5"
+_ENV_SYNC_LOCK = threading.Lock()
+_ENV_PATH = os.path.join(_DIR_SCRIPT, ".env")
+try:
+    _LAST_ENV_MTIME: float = os.path.getmtime(_ENV_PATH) if os.path.exists(_ENV_PATH) else 0.0
+except OSError:
+    _LAST_ENV_MTIME = 0.0
+
+
+def _sync_env_file_if_modified() -> None:
+    """Sinkronkan perubahan .env eksternal (mis. dari proses lain / edit manual) ke os.environ."""
+    global _LAST_ENV_MTIME
+    if not os.path.exists(_ENV_PATH):
+        return
+    try:
+        mtime = os.path.getmtime(_ENV_PATH)
+    except OSError:
+        return
+    if mtime <= _LAST_ENV_MTIME:
+        return
+    with _ENV_SYNC_LOCK:
+        try:
+            mtime = os.path.getmtime(_ENV_PATH)
+        except OSError:
+            return
+        if mtime <= _LAST_ENV_MTIME:
+            return
+        try:
+            with open(_ENV_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip('"').strip("'")
+                    if k:
+                        os.environ[k] = v
+            _LAST_ENV_MTIME = mtime
+        except Exception:
+            pass
 
 
 def _env_cfg(key: str, default, cast_type=str):
     """Baca override konfigurasi dari environment variable atau .env secara live."""
+    _sync_env_file_if_modified()
     raw = os.environ.get(key, "").strip()
     if not raw:
         env_path = os.path.join(_DIR_SCRIPT, ".env")
@@ -723,8 +764,8 @@ def _apply_loose_overrides(conf: dict) -> dict:
     conf.update({
         "AUTO_LOOSE_MODE": True,
         "LOOSE_LOT": _env_cfg("LOOSE_LOT", 0.01, float),
-        "MIN_ZONE_SCORE": 0.0,
-        "EARLY_PENDING_MIN_SCORE": 0.0,
+        "MIN_ZONE_SCORE": _env_cfg("LOOSE_MIN_ZONE_SCORE", 55.0, float),
+        "EARLY_PENDING_MIN_SCORE": _env_cfg("LOOSE_EARLY_PENDING_MIN_SCORE", 65.0, float),
         "MIN_RR": rr,
         "TP1_RR": rr,
         "TP1_MODE": "FIXED_RR",
@@ -822,6 +863,13 @@ def _build_auto_trading_config() -> dict:
         "CHASE_PRICE": _env_cfg("CHASE_PRICE", False, bool),
         "EXECUTION_CHASE_MAX_ATR_M5": _env_cfg("EXECUTION_CHASE_MAX_ATR_M5", 0.35, float),
         "EXECUTION_CHASE_MAX_POINTS": _env_cfg("EXECUTION_CHASE_MAX_POINTS", 1.5, float),
+        "AUTO_IMPULSE_DETECT_ENABLED": _env_cfg("AUTO_IMPULSE_DETECT_ENABLED", True, bool),
+        "AUTO_IMPULSE_FOLLOW_ENABLED": _env_cfg("AUTO_IMPULSE_FOLLOW_ENABLED", True, bool),
+        "IMPULSE_MIN_BODY_ATR": _env_cfg("IMPULSE_MIN_BODY_ATR", 1.6, float),
+        "IMPULSE_MIN_MULTI_ATR": _env_cfg("IMPULSE_MIN_MULTI_ATR", 2.2, float),
+        "IMPULSE_MIN_BODY_RATIO": _env_cfg("IMPULSE_MIN_BODY_RATIO", 0.60, float),
+        "IMPULSE_MIN_VOL_RATIO": _env_cfg("IMPULSE_MIN_VOL_RATIO", 1.4, float),
+        "IMPULSE_LOOKBACK_CLOSED_BARS": _env_cfg("IMPULSE_LOOKBACK_CLOSED_BARS", 3, int),
         "MARTINGALE": False,
         "GRID_TRADING": False,
         "AVERAGING_LOSS": False,
@@ -935,5 +983,6 @@ def get_telegram_config() -> dict:
         "TELEGRAM_NOTIFY_EXECUTION": _env_cfg("TELEGRAM_NOTIFY_EXECUTION", True, bool),
         "TELEGRAM_NOTIFY_DRY_RUN": _env_cfg("TELEGRAM_NOTIFY_DRY_RUN", False, bool),
         "TELEGRAM_NOTIFY_NEWS": _env_cfg("TELEGRAM_NOTIFY_NEWS", True, bool),
-        "TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS": max(15, _env_cfg("TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS", 30, int)),
+        "TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS": max(10, _env_cfg("TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS", 15, int)),
+        "TELEGRAM_NOTIFY_NEWS_POST_VOLATILITY": _env_cfg("TELEGRAM_NOTIFY_NEWS_POST_VOLATILITY", False, bool),
     }

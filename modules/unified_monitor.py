@@ -3386,6 +3386,32 @@ class UnifiedMonitor:
                         from modules.utils import _catat_error
                         _catat_error("unified_monitor_zone_tracker", tracker_exc)
 
+        impulse_info = getattr(self, "_last_impulse_info", None)
+        if (
+            isinstance(shared_snap, dict)
+            and isinstance(shared_snap.get("frames"), dict)
+            and not tick_only
+            and str(shared_snap.get("market_status") or "").upper() != "CLOSED"
+        ):
+            try:
+                from modules.impulse_detector import detect_institutional_impulse
+                _imp_px_um = safe_float(
+                    shared_snap.get("current_price") or shared_snap.get("snapshot_price") or shared_snap.get("mid"),
+                    0.0,
+                )
+                impulse_info = detect_institutional_impulse(
+                    frames=shared_snap.get("frames"),
+                    current_price=_imp_px_um,
+                    server_time=shared_snap.get("server_time"),
+                    symbol=self.symbol,
+                )
+                self._last_impulse_info = impulse_info
+            except Exception:
+                impulse_info = None
+        elif isinstance(shared_snap, dict) and str(shared_snap.get("market_status") or "").upper() == "CLOSED":
+            impulse_info = None
+            self._last_impulse_info = None
+
         if isinstance(shared_snap, dict) and shared_snap.get("live") is True and not tick_only:
             try:
                 from modules.mt5_chart_overlay import export_mt5_chart_overlay
@@ -3394,6 +3420,7 @@ class UnifiedMonitor:
                     decision=(smc_res or {}).get("decision") if isinstance(smc_res, dict) else None,
                     snr_result=snr_res if isinstance(snr_res, dict) else None,
                     symbol=self.symbol,
+                    impulse_info=impulse_info,
                 )
             except Exception:
                 pass
@@ -4176,10 +4203,20 @@ class UnifiedMonitor:
         else:
             self._event_state_dedup[("ACCOUNT", "RISK_SUMMARY")] = "CLEAN"
 
+        if isinstance(impulse_info, dict) and impulse_info.get("detected") and impulse_info.get("summary_text"):
+            _register_event(
+                "IMPULSE",
+                "ORDERFLOW_SURGE",
+                str(impulse_info.get("signature") or impulse_info.get("summary_text")),
+                f"IMPULSE {impulse_info.get('summary_text')}",
+                terminal=True,
+            )
+
         recent_event_strings = [
             ev["text"] if isinstance(ev, dict) else str(ev)
             for ev in self._recent_events[-5:]
         ]
+        cycle_result["impulse_orderflow"] = impulse_info
         cycle_result["live_ticker"] = self._build_live_ticker(
             shared_snap,
             is_live_poll=(not self._async_ticker_active and (snapshot is None or tick_only)),

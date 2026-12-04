@@ -357,7 +357,7 @@ def validate_zone_quality_layer(
             f"Score zona ({zone.score:.1f}) di bawah minimum {min_score:.1f}",
         )
 
-    if is_far_reference_zone(zone, current_price=current_price) and not bool(conf.get("AUTO_LOOSE_MODE", False)):
+    if is_far_reference_zone(zone, current_price=current_price):
         return (
             False,
             STATE_RADAR,

@@ -342,7 +342,7 @@ void RefreshOverlay(const bool force_redraw = false)
                        ? (datetime)start_sec
                        : (now_t - 80 * period_sec);
          bool is_active = (z_status == "ACTIVE");
-         bool do_fill = (InpFillZones && is_active);
+         bool do_fill = InpFillZones;
          int line_w = (score >= 70.0) ? 2 : 1;
          ENUM_LINE_STYLE lstyle = is_active ? STYLE_SOLID : STYLE_DOT;
          color clr = is_sup ? InpColorSmcSupply : InpColorSmcDemand;
@@ -370,7 +370,7 @@ void RefreshOverlay(const bool force_redraw = false)
          int line_w = (score >= 70.0) ? 2 : 1;
          color clr = is_res ? InpColorSnrRes : InpColorSnrSup;
          string nm = StringFormat("%sSNR_%d", OBJ_PREFIX, i);
-         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_DASH, line_w, false);
+         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_DASH, line_w, InpFillZones);
          double lbl_y = PickNonOverlappingY(lo, mid, hi, min_gap, used_lbl_y, used_lbl_cnt);
          DrawZoneText(nm + "_T", t_right, lbl_y, " " + label, clr);
          cnt_snr++;
@@ -384,12 +384,14 @@ void RefreshOverlay(const bool force_redraw = false)
          bool is_bear = (StringFind(z_type, "BEAR") >= 0);
          if(live_px > 0.0 && !is_bear && live_px < lo)
             continue;
+         if(live_px > 0.0 && is_bear && live_px > hi)
+            continue;
          datetime t1 = (start_sec > 0 && (datetime)start_sec < now_t)
                        ? (datetime)start_sec
                        : (now_t - 60 * period_sec);
          color clr = is_bear ? InpColorFvgBear : InpColorFvgBull;
          string nm = StringFormat("%sFVG_%d", OBJ_PREFIX, i);
-         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_DOT, 1, false);
+         DrawZoneRect(nm, t1, t_right, lo, hi, clr, STYLE_DOT, 1, InpFillZones);
          double lbl_y = PickNonOverlappingY(mid, hi, lo, min_gap, used_lbl_y, used_lbl_cnt);
          DrawZoneText(nm + "_T", t_right, lbl_y, " " + label, clr);
          cnt_fvg++;

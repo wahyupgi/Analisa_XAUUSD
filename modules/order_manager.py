@@ -106,6 +106,7 @@ class PendingOrderManager:
         news_override: Optional[Dict[str, Any]] = None,
         symbol: str = SYMBOL,
         snr_result: Optional[Dict[str, Any]] = None,
+        extra_zones: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Evaluasi seluruh pending order milik scanner dan batalkan segera apabila tidak lagi valid.
@@ -161,6 +162,14 @@ class PendingOrderManager:
                     if sz_id and sz_id not in seen_live_ids:
                         seen_live_ids.add(sz_id)
                         active_live_zones.append(sz)
+        for ez in (extra_zones or []):
+            if isinstance(ez, dict):
+                ez_id = str(ez.get("zone_id") or "").strip()
+                if ez_id and ez_id not in zones_by_id:
+                    zones_by_id[ez_id] = ez
+                if ez_id and ez_id not in seen_live_ids:
+                    seen_live_ids.add(ez_id)
+                    active_live_zones.append(ez)
         rejected_live_zones = [z for z in (sc.get("rejected_zones") or []) if isinstance(z, dict)]
         for z in rejected_live_zones:
             if z.get("zone_id"):
@@ -354,7 +363,11 @@ class PendingOrderManager:
                     if sid:
                         with self.state_mgr.lock:
                             cur_rec_c = self.state_mgr.get_setup(sid) or {}
-                            if not cur_rec_c.get("position_ticket") and not cur_rec_c.get("stopped_out"):
+                            if (
+                                cancel_code in (REASON_ZONE_TOO_FAR, REASON_GRADE_A_WAIT_CONFIRM, REASON_NEWS_BLACKOUT)
+                                and not cur_rec_c.get("position_ticket")
+                                and not cur_rec_c.get("stopped_out")
+                            ):
                                 exec_ids = self.state_mgr.state.get("executed_setup_ids") or []
                                 if sid in exec_ids:
                                     exec_ids.remove(sid)

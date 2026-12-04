@@ -728,6 +728,114 @@ class TestTelegramBotIntegration(unittest.TestCase):
             self.assertTrue(r_cls["ok"], r_cls)
             self.assertIn("ditutup", r_cls["output"])
 
+    def test_14_prerelease_news_alerts_before_event_and_post_volatility_suppressed(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        from modules import analisis_pasar
+        from modules.us_news_radar import NewsAlertEngine, _collect_ff_supplement_events
+
+        ev_dt = datetime(2026, 12, 4, 2, 37, tzinfo=timezone.utc)  # 09:37 WIB
+        ev = {
+            "id": "FF|2026-12-04T02:37:00+00:00|usclaims",
+            "key": "FF_USD",
+            "event_type": "FF_USD",
+            "name": "US Unemployment Claims",
+            "impact": "HIGH",
+            "dt_utc": ev_dt.isoformat(),
+            "unit": "",
+            "forecast": "215K",
+            "actual": None,
+            "previous": "213K",
+            "revised": False,
+            "source": "ForexFactory (USD Calendar)",
+            "official_agency": "ForexFactory",
+            "verification": "VERIFIED",
+            "series": None,
+        }
+        state_ready = {"status": "READY", "events": [ev], "source_status": {"FRED": "OK"}}
+        gold_empty = {"status": "UNAVAILABLE", "articles": []}
+
+        # 1) Seluruh stage pra-rilis T-60, T-30, T-15, T-5, T-2 (FINAL WARNING) aktif SEBELUM jam berita
+        eng = NewsAlertEngine()
+        for mins_before, expected_tag in [
+            (45, "(UPCOMING)"),
+            (25, "(CAUTION)"),
+            (12, "(HIGH ALERT)"),
+            (4, "(RELEASE IMMINENT)"),
+            (2, "(FINAL WARNING)"),
+        ]:
+            now_t = ev_dt - timedelta(minutes=mins_before)
+            res = eng.evaluate(now=now_t, state=state_ready, gold_state=gold_empty)
+            self.assertEqual(len(res["alerts"]), 1, f"Expected pre-release alert at T-{mins_before}m")
+            self.assertIn(expected_tag, res["alerts"][0])
+            self.assertIn("T-", res["alerts"][0])
+
+        # 2) Cache STALE saat refresh di background TIDAK boleh memblokir alert pra-rilis
+        eng_stale = NewsAlertEngine()
+        state_stale = {"status": "STALE", "events": [ev], "source_status": {"FRED": "OK"}}
+        res_stale_pre = eng_stale.evaluate(now=ev_dt - timedelta(minutes=10), state=state_stale, gold_state=gold_empty)
+        self.assertEqual(len(res_stale_pre["alerts"]), 1)
+        self.assertIn("(HIGH ALERT)", res_stale_pre["alerts"][0])
+        res_stale_post = eng_stale.evaluate(now=ev_dt + timedelta(minutes=4), state=state_stale, gold_state=gold_empty)
+        self.assertEqual(res_stale_post["alerts"], [])
+
+        # 3) T-2m (FINAL WARNING) memakai ikon 🚨 di Telegram; POST-RELEASE VOLATILITY (T+4m) disaring default
+        t2_msg = format_news_alert_notification(
+            "[US NEWS ALERT] HIGH IMPACT | Unemployment Claims | T-2m (FINAL WARNING)\n"
+            "RELEASE : 09:37 WIB | SOURCE: VERIFIED (ForexFactory)\n"
+            "XAUUSD RISK : VOLATILE"
+        )
+        self.assertIn("🚨", t2_msg)
+
+        self.cfg_state["TELEGRAM_NOTIFY_NEWS"] = True
+        self.cfg_state["TELEGRAM_NOTIFY_NEWS_POST_VOLATILITY"] = False
+        self.http.calls.clear()
+        post_vol_alert = (
+            "[US NEWS ALERT] HIGH IMPACT | Unemployment Claims | T+4m (POST-RELEASE VOLATILITY)\n"
+            "RELEASE : 09:37 WIB | SOURCE: VERIFIED (ForexFactory)\n"
+            "XAUUSD RISK : VOLATILE"
+        )
+        self.assertFalse(self.bot.notify_news_alert(post_vol_alert))
+
+        actual_update = (
+            "[US NEWS UPDATE] CPI | ACTUAL 2.8% vs FORECAST 2.7% (PREV 2.6%)\n"
+            "XAUUSD IMPACT : BEARISH | SOURCE: VERIFIED (BLS)"
+        )
+        self.assertTrue(self.bot.notify_news_alert(actual_update))
+
+        # Bila TELEGRAM_NOTIFY_NEWS_POST_VOLATILITY=True maka POST-RELEASE VOLATILITY diizinkan
+        self.cfg_state["TELEGRAM_NOTIFY_NEWS_POST_VOLATILITY"] = True
+        self.assertTrue(self.bot.notify_news_alert(post_vol_alert + " [OPT_IN]"))
+        self.bot._send_queue.join()
+        send_calls = [c for c in self.http.calls if c["url"].endswith("/sendMessage")]
+        self.assertEqual(len(send_calls), 2)
+
+        # 4) Suplemen ForexFactory USD High/Medium tidak menduplikasi event FRED yang sudah ada
+        ff_events = [
+            {"dt": ev_dt, "impact": "High", "title": "US Unemployment Claims", "forecast": "215K", "previous": "213K"},
+            {"dt": ev_dt + timedelta(hours=2), "impact": "Medium", "title": "Factory Orders m/m", "forecast": "0.3%", "previous": "0.1%"},
+        ]
+        with patch.dict(analisis_pasar._CACHE_BERITA, {"events": ff_events, "waktu": time.time(), "gagal": False, "err": ""}):
+            merged = _collect_ff_supplement_events([ev])
+            self.assertEqual(len(merged), 1)
+            self.assertEqual(merged[0]["name"], "Factory Orders m/m")
+            self.assertEqual(merged[0]["impact"], "MEDIUM")
+
+        # 5) poll_and_notify_news_alerts dengan mock alert_engine langsung mengirim alert pra-rilis
+        self.cfg_state["TELEGRAM_NOTIFY_NEWS_POST_VOLATILITY"] = False
+        self.http.calls.clear()
+        eng_poll = NewsAlertEngine()
+        class _FakePreEngine:
+            def evaluate(self_inner):
+                return eng_poll.evaluate(now=ev_dt - timedelta(minutes=2), state=state_ready, gold_state=gold_empty)
+        cnt_sent = self.bot.poll_and_notify_news_alerts(force=True, alert_engine=_FakePreEngine())
+        self.assertEqual(cnt_sent, 1)
+        self.assertEqual(self.bot.poll_and_notify_news_alerts(force=True, alert_engine=_FakePreEngine()), 0)
+        self.bot._send_queue.join()
+        send_calls2 = [c for c in self.http.calls if c["url"].endswith("/sendMessage")]
+        self.assertEqual(len(send_calls2), 1)
+        self.assertIn("FINAL WARNING", send_calls2[0]["json"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

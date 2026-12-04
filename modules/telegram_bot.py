@@ -420,7 +420,7 @@ def format_news_alert_notification(alert_text: str) -> str:
     first_up = first.upper()
 
     if "[US NEWS ALERT]" in first_up:
-        if "HIGH ALERT" in first_up or "IMMINENT" in first_up:
+        if "HIGH ALERT" in first_up or "IMMINENT" in first_up or "FINAL WARNING" in first_up:
             icon = "🚨"
         elif "CAUTION" in first_up:
             icon = "⚠️"
@@ -467,6 +467,7 @@ class TelegramBotService:
         self._sender_lock = threading.Lock()
         self._sender_thread: Optional[threading.Thread] = None
         self._poll_thread: Optional[threading.Thread] = None
+        self._news_thread: Optional[threading.Thread] = None
         self._poll_lock = threading.Lock()
 
         self._offset: Optional[int] = None
@@ -583,7 +584,39 @@ class TelegramBotService:
         self._ensure_sender_started()
         if cfg.get("TELEGRAM_POLLING_ENABLED", True):
             self.start_polling()
+        if cfg.get("TELEGRAM_NOTIFY_NEWS", True) and self._custom_http is None:
+            self.start_news_poller()
         return True
+
+    def start_news_poller(self) -> bool:
+        """Jalankan poller notifikasi berita secara independen dari timeout getUpdates."""
+        cfg = self._get_cfg()
+        if not cfg.get("TELEGRAM_ENABLED") or not cfg.get("TELEGRAM_BOT_TOKEN"):
+            return False
+        if not cfg.get("TELEGRAM_NOTIFY_NEWS", True):
+            return False
+        if self._news_thread is not None and self._news_thread.is_alive():
+            return True
+        self._stop_event.clear()
+        self._news_thread = threading.Thread(
+            target=self._news_poll_loop,
+            name="xauusd-telegram-news-poller",
+            daemon=True,
+        )
+        self._news_thread.start()
+        return True
+
+    def _news_poll_loop(self) -> None:
+        first_run = True
+        while not self._stop_event.is_set():
+            try:
+                self.poll_and_notify_news_alerts(force=first_run)
+                first_run = False
+            except Exception:
+                pass
+            cfg = self._get_cfg()
+            interval = max(10.0, float(cfg.get("TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS", 15) or 15))
+            self._stop_event.wait(timeout=interval)
 
     def start_polling(self) -> bool:
         cfg = self._get_cfg()
@@ -616,9 +649,12 @@ class TelegramBotService:
             pass
         if self._poll_thread is not None and self._poll_thread.is_alive():
             self._poll_thread.join(timeout=timeout)
+        if self._news_thread is not None and self._news_thread.is_alive():
+            self._news_thread.join(timeout=timeout)
         if self._sender_thread is not None and self._sender_thread.is_alive():
             self._sender_thread.join(timeout=timeout)
         self._poll_thread = None
+        self._news_thread = None
         self._sender_thread = None
 
     def _sender_loop(self) -> None:
@@ -781,6 +817,10 @@ class TelegramBotService:
         if not clean:
             return False
 
+        clean_up = clean.upper()
+        if "[US NEWS ALERT]" in clean_up and "POST-RELEASE VOLATILITY" in clean_up and not cfg.get("TELEGRAM_NOTIFY_NEWS_POST_VOLATILITY", False):
+            return False
+
         now_m = time.monotonic()
         with self._news_lock:
             last_ts = self._sent_news_alerts.get(clean)
@@ -796,23 +836,26 @@ class TelegramBotService:
         msg = format_news_alert_notification(clean)
         return self.send_async(msg, use_html=True)
 
-    def poll_and_notify_news_alerts(self, force: bool = False) -> int:
-        """Cek us_news_radar (termasuk peringatan T-60m/T-30m/T-15m/T-5m) dan kirim ke Telegram jika ada alert baru."""
+    def poll_and_notify_news_alerts(self, force: bool = False, alert_engine: Any = None) -> int:
+        """Cek us_news_radar (termasuk peringatan T-60m/T-30m/T-15m/T-5m/T-2m) dan kirim ke Telegram jika ada alert baru."""
         cfg = self._get_cfg()
         if not cfg.get("TELEGRAM_ENABLED", True) or not cfg.get("TELEGRAM_NOTIFY_NEWS", True):
             return 0
         if not cfg.get("TELEGRAM_BOT_TOKEN") or not parse_allowed_chat_ids(cfg.get("TELEGRAM_CHAT_ID", "")):
             return 0
 
-        interval = float(cfg.get("TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS", 30) or 30)
+        interval = float(cfg.get("TELEGRAM_NOTIFY_NEWS_INTERVAL_SECONDS", 15) or 15)
         now_m = time.monotonic()
         if not force and self._last_news_poll_mono > 0.0 and (now_m - self._last_news_poll_mono) < interval:
             return 0
         self._last_news_poll_mono = now_m
 
         try:
-            from modules.us_news_radar import get_shared_alert_engine
-            ev_res = get_shared_alert_engine().evaluate() or {}
+            if alert_engine is not None:
+                ev_res = alert_engine.evaluate() or {}
+            else:
+                from modules.us_news_radar import get_shared_alert_engine
+                ev_res = get_shared_alert_engine().evaluate() or {}
         except Exception:
             return 0
 
@@ -1201,6 +1244,7 @@ class TelegramBotService:
             "chat_ids": chats,
             "polling_enabled": bool(cfg.get("TELEGRAM_POLLING_ENABLED", True)),
             "polling_active": bool(self._poll_thread is not None and self._poll_thread.is_alive()),
+            "news_poller_active": bool(self._news_thread is not None and self._news_thread.is_alive()),
             "sender_active": bool(self._sender_thread is not None and self._sender_thread.is_alive()),
             "queue_size": self._send_queue.qsize(),
             "notify_execution": bool(cfg.get("TELEGRAM_NOTIFY_EXECUTION", True)),

@@ -31,6 +31,13 @@ _FILLED_FVG_MARKERS = frozenset(
 _MAX_OVERLAY_SMC_ZONES = 8
 _MAX_OVERLAY_SNR_ZONES = 8
 
+
+def _overlay_min_score() -> float:
+    raw = os.getenv("MT5_OVERLAY_MIN_SCORE")
+    if raw is None or not str(raw).strip():
+        return 70.0
+    return max(0.0, _safe_float(raw, 70.0))
+
 _WRITE_LOCK = threading.Lock()
 _LAST_EXPORT_CACHE: Dict[str, Tuple[str, float]] = {}
 _LAST_COUNTS_CACHE: Dict[str, Any] = {
@@ -239,12 +246,19 @@ def _is_price_on_valid_side(is_buy_zone: bool, lo: float, hi: float, cur_px: flo
     return cur_px <= hi
 
 
-def _is_valid_smc_zone(zd: Dict[str, Any], cur_px: float = 0.0) -> bool:
+def _is_valid_smc_zone(zd: Dict[str, Any], cur_px: float = 0.0, min_score: float = 0.0) -> bool:
     if zd.get("is_valid") is False or zd.get("is_broken") is True or zd.get("is_expired") is True:
+        return False
+    if zd.get("is_far_reference") is True:
         return False
     for k in ("status", "freshness", "lifecycle_status"):
         if str(zd.get(k) or "").upper() in _INVALID_MARKERS:
             return False
+    for k in ("zone_relevance", "radar_eligibility"):
+        if str(zd.get(k) or "").upper() == "FAR_REFERENCE":
+            return False
+    if _safe_float(zd.get("score"), 0.0) < min_score:
+        return False
     lo = _safe_float(zd.get("price_low", zd.get("low")), 0.0)
     hi = _safe_float(zd.get("price_high", zd.get("high")), 0.0)
     if not (lo > 0.0 and hi >= lo):
@@ -255,12 +269,19 @@ def _is_valid_smc_zone(zd: Dict[str, Any], cur_px: float = 0.0) -> bool:
     return True
 
 
-def _is_valid_snr_zone(zd: Dict[str, Any], cur_px: float = 0.0) -> bool:
-    if zd.get("is_valid") is False or zd.get("is_broken") is True:
+def _is_valid_snr_zone(zd: Dict[str, Any], cur_px: float = 0.0, min_score: float = 0.0) -> bool:
+    if zd.get("is_valid") is False or zd.get("is_broken") is True or zd.get("is_expired") is True:
+        return False
+    if zd.get("is_far_reference") is True:
         return False
     for k in ("lifecycle_status", "status", "freshness"):
         if str(zd.get(k) or "").upper() in _INVALID_MARKERS:
             return False
+    for k in ("zone_relevance", "radar_eligibility"):
+        if str(zd.get(k) or "").upper() == "FAR_REFERENCE":
+            return False
+    if _safe_float(zd.get("score"), 0.0) < min_score:
+        return False
     lo = _safe_float(zd.get("low", zd.get("price_low")), 0.0)
     hi = _safe_float(zd.get("high", zd.get("price_high")), 0.0)
     if not (lo > 0.0 and hi >= lo):
@@ -333,6 +354,7 @@ def build_overlay_rows_with_counts(
     decision: Optional[Dict[str, Any]] = None,
     snr_result: Optional[Dict[str, Any]] = None,
     symbol: str = SYMBOL,
+    impulse_info: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[str], Dict[str, int]]:
     """Susun baris TSV overlay 14 kolom beserta ringkasan jumlah objek tanpa mengubah input."""
     sc = scan_result if isinstance(scan_result, dict) else {}
@@ -353,18 +375,27 @@ def build_overlay_rows_with_counts(
     )
 
     # 1. SMC Zones + FVG
+    min_ov_score = _overlay_min_score()
     smc_pool: List[Tuple[int, Dict[str, Any]]] = []
     seen_smc = set()
     for is_active_bucket, raw_list in ((1, sc.get("active_zones") or []), (0, sc.get("radar_zones") or [])):
         for item in raw_list:
             zd = _to_dict(item)
-            if not zd or not _is_valid_smc_zone(zd, cur_px=cur_px):
+            if not zd or not _is_valid_smc_zone(zd, cur_px=cur_px, min_score=min_ov_score):
                 continue
             zid = _sanitize_tsv(zd.get("zone_id") or "")
             if not zid or zid in seen_smc:
                 continue
             seen_smc.add(zid)
             smc_pool.append((is_active_bucket, zd))
+
+    if isinstance(impulse_info, dict) and impulse_info.get("detected"):
+        pb_z = _to_dict(impulse_info.get("pullback_zone"))
+        if pb_z and _is_valid_smc_zone(pb_z, cur_px=cur_px, min_score=min_ov_score):
+            pb_zid = _sanitize_tsv(pb_z.get("zone_id") or "")
+            if pb_zid and pb_zid not in seen_smc:
+                seen_smc.add(pb_zid)
+                smc_pool.append((1, pb_z))
 
     def _smc_sort_key(pair: Tuple[int, Dict[str, Any]]) -> Tuple[int, int, float, float]:
         is_act, z = pair
@@ -391,7 +422,8 @@ def build_overlay_rows_with_counts(
         rel = _sanitize_tsv(zd.get("zone_relevance") or ("ACTIVE" if is_active_bucket else "RADAR")).upper()
         status = "ACTIVE" if rel == "ACTIVE" else "RADAR"
         start_ts = _to_mt5_epoch(zd.get("ob_candle_time")) or _to_mt5_epoch(zd.get("bos_candle_time"))
-        label = f"[SMC {tf}] {z_type} {score:.1f} ({grade}) {fresh}"
+        lbl_tag = "IMP" if (str(zd.get("source") or "").upper() == "IMPULSE" or zd.get("is_impulse_follow")) else "SMC"
+        label = f"[{lbl_tag} {tf}] {z_type} {score:.1f} ({grade}) {fresh}"
         rows.append(_format_row("SMC_ZONE", zid, "SMC", tf, z_type, lo, hi, mid, start_ts, score, grade, fresh, status, label))
         counts["smc"] += 1
 
@@ -411,17 +443,19 @@ def build_overlay_rows_with_counts(
 
     # 2. SNR Zones
     snr_sc = snr_wrap.get("scan_result") if isinstance(snr_wrap.get("scan_result"), dict) else snr_wrap
+    snr_ranked = snr_sc.get("ranked_zones") if isinstance(snr_sc.get("ranked_zones"), dict) else {}
     snr_raw_list: List[Dict[str, Any]] = []
-    for key in ("resistances", "supports", "active_zones", "zones"):
-        for item in (snr_sc.get(key) or []):
-            zd = _to_dict(item)
-            if zd:
-                snr_raw_list.append(zd)
+    for container in (snr_sc, snr_ranked):
+        for key in ("active_resistances", "active_supports", "resistances", "supports", "active_zones", "zones"):
+            for item in (container.get(key) or []):
+                zd = _to_dict(item)
+                if zd:
+                    snr_raw_list.append(zd)
 
     snr_pool: List[Dict[str, Any]] = []
     seen_snr = set()
     for zd in snr_raw_list:
-        if not _is_valid_snr_zone(zd, cur_px=cur_px):
+        if not _is_valid_snr_zone(zd, cur_px=cur_px, min_score=min_ov_score):
             continue
         zid = _sanitize_tsv(zd.get("zone_id") or "")
         if not zid or zid in seen_snr:
@@ -484,6 +518,7 @@ def build_overlay_rows(
     decision: Optional[Dict[str, Any]] = None,
     snr_result: Optional[Dict[str, Any]] = None,
     symbol: str = SYMBOL,
+    impulse_info: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Susun daftar baris TSV overlay 14 kolom dari hasil scan SMC + SNR tanpa mutasi input."""
     rows, _ = build_overlay_rows_with_counts(
@@ -491,6 +526,7 @@ def build_overlay_rows(
         decision=decision,
         snr_result=snr_result,
         symbol=symbol,
+        impulse_info=impulse_info,
     )
     return rows
 
@@ -512,6 +548,207 @@ def _atomic_write_text(path: str, content: str) -> None:
                 pass
 
 
+def _collect_invalidated_zone_ids(
+    scan_result: Optional[Dict[str, Any]] = None,
+    snr_result: Optional[Dict[str, Any]] = None,
+) -> set:
+    """Kumpulkan zone_id yang eksplisit invalid/broken/expired/rejected pada hasil scan terbaru."""
+    inv_ids = set()
+    sc = scan_result if isinstance(scan_result, dict) else {}
+    for rz in (sc.get("rejected_zones") or []):
+        zd = _to_dict(rz)
+        if zd:
+            zid = _sanitize_tsv(zd.get("zone_id") or "")
+            if zid:
+                inv_ids.add(zid)
+    for key in ("active_zones", "radar_zones", "far_reference_zones"):
+        for item in (sc.get(key) or []):
+            zd = _to_dict(item)
+            if not zd:
+                continue
+            zid = _sanitize_tsv(zd.get("zone_id") or "")
+            if not zid:
+                continue
+            if (
+                zd.get("is_valid") is False
+                or zd.get("is_broken") is True
+                or zd.get("is_expired") is True
+                or any(str(zd.get(k) or "").upper() in _INVALID_MARKERS for k in ("status", "freshness", "lifecycle_status"))
+            ):
+                inv_ids.add(zid)
+
+    snr_wrap = snr_result if isinstance(snr_result, dict) else {}
+    snr_sc = snr_wrap.get("scan_result") if isinstance(snr_wrap.get("scan_result"), dict) else snr_wrap
+    snr_ranked = snr_sc.get("ranked_zones") if isinstance(snr_sc.get("ranked_zones"), dict) else {}
+    for container in (snr_sc, snr_ranked):
+        for key in ("broken_zones", "invalidated_zones", "expired_zones"):
+            for item in (container.get(key) or []):
+                zd = _to_dict(item)
+                if zd:
+                    zid = _sanitize_tsv(zd.get("zone_id") or "")
+                    if zid:
+                        inv_ids.add(zid)
+        for item in (container.get("all_zones") or []):
+            zd = _to_dict(item)
+            if not zd:
+                continue
+            zid = _sanitize_tsv(zd.get("zone_id") or "")
+            if not zid:
+                continue
+            if (
+                zd.get("is_valid") is False
+                or zd.get("is_broken") is True
+                or zd.get("is_expired") is True
+                or any(str(zd.get(k) or "").upper() in _INVALID_MARKERS for k in ("lifecycle_status", "status", "freshness"))
+            ):
+                inv_ids.add(zid)
+    return inv_ids
+
+
+def _merge_retained_unbroken_rows(
+    new_rows: List[str],
+    prev_rows: List[str],
+    cur_px: float,
+    invalidated_ids: set,
+    symbol: str,
+    max_retained_smc: int = 16,
+    max_retained_snr: int = 16,
+) -> Tuple[List[str], Dict[str, int]]:
+    """
+    Pertahankan baris zona & plan sebelumnya yang belum invalid/tertembus harga live
+    agar garis/kotak di chart MT5 tidak mendadak hilang saat refresh.
+    """
+    if not prev_rows or len(new_rows) < 2:
+        counts_def = {"smc": 0, "snr": 0, "fvg": 0, "plan": 0}
+        for ln in new_rows[2:]:
+            k = ln.split("\t", 1)[0]
+            if k == "SMC_ZONE":
+                counts_def["smc"] += 1
+            elif k == "SNR_ZONE":
+                counts_def["snr"] += 1
+            elif k == "FVG":
+                counts_def["fvg"] += 1
+            elif k == "PLAN_ENTRY":
+                counts_def["plan"] = 1
+        return new_rows, counts_def
+
+    # Cocokkan simbol dasar pada baris META sebelumnya (6 karakter awal)
+    sym_base = str(symbol or "").strip().upper()[:6]
+    for ln in prev_rows:
+        cols = ln.split("\t")
+        if len(cols) >= 2 and cols[0] == "META":
+            prev_sym = str(cols[1] or "").strip().upper()[:6]
+            if sym_base and prev_sym and prev_sym != sym_base:
+                return _merge_retained_unbroken_rows(new_rows, [], cur_px, invalidated_ids, symbol)
+            break
+
+    present_keys = set()
+    has_new_plan = False
+    smc_cnt = 0
+    snr_cnt = 0
+    for ln in new_rows[2:]:
+        cols = ln.split("\t")
+        if len(cols) >= 2:
+            present_keys.add((cols[0], cols[1]))
+            if cols[0] == "PLAN_ENTRY":
+                has_new_plan = True
+            elif cols[0] == "SMC_ZONE":
+                smc_cnt += 1
+            elif cols[0] == "SNR_ZONE":
+                snr_cnt += 1
+
+    retained_rows: List[str] = []
+    prev_plan_rows: List[Tuple[str, List[str]]] = []
+
+    for ln in prev_rows:
+        cols = ln.split("\t")
+        if len(cols) < 14:
+            continue
+        kind, obj_id = cols[0], cols[1]
+        if kind in ("KIND", "META") or (kind, obj_id) in present_keys:
+            continue
+
+        parent_id = obj_id[4:] if (kind == "FVG" and obj_id.startswith("FVG_")) else obj_id
+        if obj_id in invalidated_ids or parent_id in invalidated_ids:
+            continue
+
+        z_type = cols[4].upper()
+        lo = _safe_float(cols[5], 0.0)
+        hi = _safe_float(cols[6], 0.0)
+
+        if kind in ("SMC_ZONE", "SNR_ZONE"):
+            if lo <= 0.0 or hi < lo:
+                continue
+            is_sell = ("SUPPLY" in z_type) or ("RES" in z_type)
+            if cur_px > 0.0 and not _is_price_on_valid_side(not is_sell, lo, hi, cur_px):
+                continue
+            if kind == "SMC_ZONE":
+                if smc_cnt >= max_retained_smc:
+                    continue
+                smc_cnt += 1
+            else:
+                if snr_cnt >= max_retained_snr:
+                    continue
+                snr_cnt += 1
+            present_keys.add((kind, obj_id))
+            retained_rows.append(ln)
+        elif kind == "FVG":
+            if lo <= 0.0 or hi <= lo:
+                continue
+            is_bear = ("BEAR" in z_type)
+            if cur_px > 0.0 and not _is_price_on_valid_side(not is_bear, lo, hi, cur_px):
+                continue
+            present_keys.add((kind, obj_id))
+            retained_rows.append(ln)
+        elif kind in ("PLAN_ENTRY", "PLAN_SL", "PLAN_TP"):
+            prev_plan_rows.append((ln, cols))
+
+    if (not has_new_plan) and prev_plan_rows:
+        p_dir = ""
+        sl_p = 0.0
+        tp_p = 0.0
+        plan_zid = ""
+        for _, pcols in prev_plan_rows:
+            k_p, id_p = pcols[0], pcols[1]
+            p_dir = p_dir or pcols[4].upper()
+            px_p = _safe_float(pcols[5], 0.0)
+            if k_p == "PLAN_SL":
+                sl_p = px_p
+                if id_p.startswith("PLAN_SL_"):
+                    plan_zid = plan_zid or id_p[8:]
+            elif k_p == "PLAN_TP":
+                tp_p = px_p
+                if id_p.startswith("PLAN_TP_"):
+                    plan_zid = plan_zid or id_p[8:]
+            elif k_p == "PLAN_ENTRY" and id_p.startswith("PLAN_ENTRY_"):
+                plan_zid = plan_zid or id_p[11:]
+
+        plan_invalid = bool(plan_zid and plan_zid in invalidated_ids)
+        if (not plan_invalid) and cur_px > 0.0 and sl_p > 0.0 and tp_p > 0.0:
+            if p_dir == "BUY" and (cur_px <= sl_p or cur_px >= tp_p):
+                plan_invalid = True
+            elif p_dir == "SELL" and (cur_px >= sl_p or cur_px <= tp_p):
+                plan_invalid = True
+
+        if not plan_invalid:
+            for pln_ln, _ in prev_plan_rows:
+                retained_rows.append(pln_ln)
+
+    merged = list(new_rows) + retained_rows
+    final_counts = {"smc": 0, "snr": 0, "fvg": 0, "plan": 0}
+    for ln in merged[2:]:
+        k = ln.split("\t", 1)[0]
+        if k == "SMC_ZONE":
+            final_counts["smc"] += 1
+        elif k == "SNR_ZONE":
+            final_counts["snr"] += 1
+        elif k == "FVG":
+            final_counts["fvg"] += 1
+        elif k == "PLAN_ENTRY":
+            final_counts["plan"] = 1
+    return merged, final_counts
+
+
 def export_mt5_chart_overlay(
     scan_result: Optional[Dict[str, Any]] = None,
     decision: Optional[Dict[str, Any]] = None,
@@ -521,6 +758,8 @@ def export_mt5_chart_overlay(
     output_paths: Optional[List[str]] = None,
     force: bool = False,
     silent: bool = True,
+    impulse_info: Optional[Dict[str, Any]] = None,
+    retain_unbroken: bool = True,
 ) -> Dict[str, Any]:
     """
     Ekspor overlay zona ke file TSV MT5 secara atomik & fail-silent.
@@ -539,15 +778,38 @@ def export_mt5_chart_overlay(
             decision=decision,
             snr_result=snr_result,
             symbol=symbol,
+            impulse_info=impulse_info,
         )
-        payload = "\n".join(rows) + "\n"
-        # Abaikan baris META (index 1, berisi detik timestamp) saat mengecek perubahan konten
-        stable_body = "\n".join([rows[0]] + rows[2:])
-        digest = hashlib.sha256(stable_body.encode("utf-8")).hexdigest()
         now_mono = time.monotonic()
 
         written: List[str] = []
         with _WRITE_LOCK:
+            if retain_unbroken:
+                prev_rows: List[str] = []
+                for p_chk in targets:
+                    if os.path.isfile(p_chk):
+                        try:
+                            with open(p_chk, "r", encoding="utf-8") as fh:
+                                prev_rows = fh.read().splitlines()
+                            break
+                        except Exception:
+                            prev_rows = []
+                if prev_rows:
+                    _, _, cur_px_ov = _extract_meta(scan_result, decision, snr_result, symbol)
+                    inv_ids = _collect_invalidated_zone_ids(scan_result=scan_result, snr_result=snr_result)
+                    rows, counts = _merge_retained_unbroken_rows(
+                        rows,
+                        prev_rows,
+                        cur_px=cur_px_ov,
+                        invalidated_ids=inv_ids,
+                        symbol=symbol,
+                    )
+
+            payload = "\n".join(rows) + "\n"
+            # Abaikan baris META (index 1, berisi detik timestamp) saat mengecek perubahan konten
+            stable_body = "\n".join([rows[0]] + rows[2:])
+            digest = hashlib.sha256(stable_body.encode("utf-8")).hexdigest()
+
             for p in targets:
                 norm_p = os.path.normcase(os.path.abspath(p))
                 prev = _LAST_EXPORT_CACHE.get(norm_p)

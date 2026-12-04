@@ -359,17 +359,8 @@ class AutoExecutionMonitor:
                             eff_snap.update({"bid": b_v, "ask": a_v, "mid": m_v, "current_price": m_v, "spread": sp_v, "tick_age": 0.0})
                             eff_scan.update({"bid": b_v, "ask": a_v, "mid": m_v, "current_price": m_v, "spread": sp_v})
 
-            # Audit pending order scanner terhadap struktur terbaru & news blackout
-            ord_audit = self.order_mgr.audit_and_manage_pending_orders(
-                snapshot=eff_snap,
-                scan_result=eff_scan,
-                news_override=news_override,
-                symbol=self.symbol,
-                snr_result=eff_snr,
-            )
-
-            # Evaluasi kandidat zona terbaik (Hybrid SMC + SNR) menggunakan Validator 7-Lapis
-            # Mendukung multi-zone pending limit (ketika MAX_ACTIVE_PENDING_ORDERS <= 0 atau masih di bawah kuota)
+            # Evaluasi kandidat zona terbaik (Hybrid SMC + SNR + Impulse Pullback) terlebih dahulu
+            # agar seluruh zona aktif/dinamis ikut dikenali saat audit pending order (cegah cancel->re-place loop).
             candidates = select_candidate_zones(eff_scan, eff_dec, snr_result=eff_snr)
             # Stabilitas zona SNR: zona SNR hanya boleh dieksekusi setelah hadir terus-menerus >= N detik.
             # Zona yang baru muncul / sering berganti (flip fokus) tidak boleh langsung memicu order.
@@ -398,6 +389,56 @@ class AutoExecutionMonitor:
                 or str(c.get("zone_id") or "") in _locked_snr_Ids
                 or (_now_m - _seen.get(str(c.get("zone_id")), _now_m)) >= _min_stable
             ]
+            impulse_info: Optional[Dict[str, Any]] = None
+            if bool(self.cfg.get("AUTO_IMPULSE_DETECT_ENABLED", True)) and isinstance(eff_snap, dict) and isinstance(eff_snap.get("frames"), dict):
+                try:
+                    from modules.impulse_detector import detect_institutional_impulse
+                    _imp_px = float(eff_snap.get("current_price") or (eff_scan or {}).get("current_price") or 0.0)
+                    impulse_info = detect_institutional_impulse(
+                        frames=eff_snap.get("frames"),
+                        current_price=_imp_px,
+                        server_time=eff_snap.get("server_time"),
+                        news_state=news_override if isinstance(news_override, dict) else None,
+                        gold_news_state={"status": "UNAVAILABLE", "articles": []} if news_override is not None else None,
+                        cfg=self.cfg,
+                        symbol=self.symbol,
+                    )
+                except Exception:
+                    impulse_info = None
+                if isinstance(impulse_info, dict) and impulse_info.get("detected") and bool(self.cfg.get("AUTO_IMPULSE_FOLLOW_ENABLED", True)):
+                    _want_zt = "DEMAND" if str(impulse_info.get("direction") or "").upper() == "BUY" else "SUPPLY"
+                    candidates = (
+                        [c for c in candidates if str(c.get("zone_type") or "").upper() == _want_zt]
+                        + [c for c in candidates if str(c.get("zone_type") or "").upper() != _want_zt]
+                    )
+                    _pb_z = impulse_info.get("pullback_zone")
+                    if isinstance(_pb_z, dict):
+                        _pb_id = str(_pb_z.get("zone_id") or "")
+                        _pb_lo = float(_pb_z.get("price_low") or 0.0)
+                        _pb_hi = float(_pb_z.get("price_high") or 0.0)
+                        _pb_mid = (_pb_lo + _pb_hi) / 2.0
+                        _pb_tol = max(1.0, 0.5 * (_pb_hi - _pb_lo))
+                        _dup_pb = any(
+                            str(c.get("zone_id") or "") == _pb_id
+                            or (
+                                str(c.get("zone_type") or "").upper() == _want_zt
+                                and abs(((float(c.get("price_low") or c.get("low") or 0.0) + float(c.get("price_high") or c.get("high") or 0.0)) / 2.0) - _pb_mid) <= _pb_tol
+                            )
+                            for c in candidates
+                        )
+                        if not _dup_pb:
+                            candidates = [_pb_z] + candidates
+
+            # Audit pending order scanner terhadap struktur terbaru, kandidat dinamis, & news blackout
+            ord_audit = self.order_mgr.audit_and_manage_pending_orders(
+                snapshot=eff_snap,
+                scan_result=eff_scan,
+                news_override=news_override,
+                symbol=self.symbol,
+                snr_result=eff_snr,
+                extra_zones=candidates,
+            )
+
             best_eval: Optional[Dict[str, Any]] = None
             evaluated_list: List[Dict[str, Any]] = []
             ready_market_eval: Optional[Dict[str, Any]] = None
@@ -565,6 +606,7 @@ class AutoExecutionMonitor:
                 "extra_pending_outcomes": extra_pending_outcomes,
                 "position_audit": pos_audit,
                 "order_audit": ord_audit,
+                "impulse_orderflow": impulse_info,
                 "premarket_plan": (eff_dec.get("best_trade_plan") if isinstance(eff_dec, dict) else None) if not acc_snap.get("market_open") else None,
             }
             self.state_mgr.record_last_decision({
@@ -620,6 +662,9 @@ def format_adaptive_execution_panel(
         f"AUTO TRADING : {auto_lbl}",
         f"MT5 STATUS   : {mt5_stat}",
     ]
+    _imp_panel = cyc.get("impulse_orderflow") if isinstance(cyc.get("impulse_orderflow"), dict) else None
+    if isinstance(_imp_panel, dict) and _imp_panel.get("detected") and _imp_panel.get("summary_text"):
+        lines.append(f"IMPULSE FLOW : {_imp_panel['summary_text']}")
 
     if not ev:
         lines.extend([

@@ -836,6 +836,130 @@ class TestTelegramBotIntegration(unittest.TestCase):
         self.assertEqual(len(send_calls2), 1)
         self.assertIn("FINAL WARNING", send_calls2[0]["json"]["text"])
 
+    def test_15_gold_news_no_startup_blast_stale_filtered_and_directional_only(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        from modules.us_news_radar import NewsAlertEngine
+
+        now_utc = datetime(2026, 12, 7, 7, 41, 0, tzinfo=timezone.utc)  # 14:41 WIB
+        state_empty = {"status": "READY", "events": [], "source_status": {"FRED": "OK"}}
+
+        art_1432 = {
+            "article_id": "art_1432",
+            "canonical_url": "https://www.fxstreet.com/news/1432",
+            "publisher": "FXStreet",
+            "headline": "Forex Today: US Dollar holds steady to start critical Fed week",
+            "topic": "US Dollar / DXY",
+            "published_at": "2026-12-07T07:32:00+00:00",  # 9m old
+            "updated_at": "2026-12-07T07:32:00+00:00",
+            "credibility_tier": 2,
+            "relevance_score": 80,
+            "integrity_status": "VERIFIED",
+            "sentiment": {"direction": "NEUTRAL"},
+        }
+        art_1425 = {
+            "article_id": "art_1425",
+            "canonical_url": "https://www.fxstreet.com/news/1425",
+            "publisher": "FXStreet",
+            "headline": "Euro holds marginal gains despite downbeat German Factory Orders",
+            "topic": "US Employment (NFP)",
+            "published_at": "2026-12-07T07:25:00+00:00",  # 16m old (>15m default)
+            "updated_at": "2026-12-07T07:25:00+00:00",
+            "credibility_tier": 2,
+            "relevance_score": 70,
+            "integrity_status": "VERIFIED",
+            "sentiment": {"direction": "UNCONFIRMED"},
+        }
+
+        eng = NewsAlertEngine()
+        with patch("modules.us_news_radar._get_gold_news_alert_max_age_minutes", return_value=15.0):
+            # 1) Siklus startup tidak boleh meledakkan artikel yang sudah ada di feed ke gold_alerts
+            res1 = eng.evaluate(
+                now=now_utc,
+                state=state_empty,
+                gold_state={"status": "READY", "articles": [art_1432, art_1425]},
+            )
+            self.assertEqual(res1["gold_alerts"], [])
+            self.assertEqual(res1["alerts"], [])
+
+            # 2) Siklus berikutnya: artikel baru usia 2m -> alert muncul; artikel telat usia 25m -> disaring
+            now_next = now_utc + timedelta(seconds=30)
+            art_fresh_2m = {
+                "article_id": "art_fresh_2m",
+                "canonical_url": "https://www.fxstreet.com/news/fresh-2m",
+                "publisher": "FXStreet",
+                "headline": "Gold surges above $3,800 after surprise Fed dovish signal",
+                "topic": "Fed Rate / Powell",
+                "published_at": (now_next - timedelta(minutes=2)).isoformat(),
+                "updated_at": (now_next - timedelta(minutes=2)).isoformat(),
+                "credibility_tier": 1,
+                "relevance_score": 90,
+                "integrity_status": "VERIFIED",
+                "sentiment": {"direction": "POTENTIAL BULLISH"},
+            }
+            art_stale_25m = {
+                "article_id": "art_stale_25m",
+                "canonical_url": "https://www.fxstreet.com/news/stale-25m",
+                "publisher": "FXStreet",
+                "headline": "Delayed commentary on US yields",
+                "topic": "US Yields / Treasury",
+                "published_at": (now_next - timedelta(minutes=25)).isoformat(),
+                "updated_at": (now_next - timedelta(minutes=25)).isoformat(),
+                "credibility_tier": 2,
+                "relevance_score": 75,
+                "integrity_status": "VERIFIED",
+                "sentiment": {"direction": "POTENTIAL BEARISH"},
+            }
+            res2 = eng.evaluate(
+                now=now_next,
+                state=state_empty,
+                gold_state={"status": "READY", "articles": [art_fresh_2m, art_stale_25m, art_1432, art_1425]},
+            )
+            self.assertEqual(len(res2["gold_alerts"]), 1)
+            self.assertIn("Gold surges above $3,800", res2["gold_alerts"][0])
+
+        # 3) Filter Telegram untuk GOLD NEWS: tolak NEUTRAL & UNCONFIRMED secara default, loloskan BULLISH/BEARISH
+        self.cfg_state["TELEGRAM_NOTIFY_NEWS"] = True
+        self.cfg_state["TELEGRAM_NOTIFY_GOLD_NEWS"] = True
+        self.cfg_state["TELEGRAM_NOTIFY_GOLD_NEWS_ONLY_DIRECTIONAL"] = True
+        self.http.calls.clear()
+
+        neutral_alert = (
+            "[GOLD NEWS] NEW | US Dollar / DXY | Potential Impact: NEUTRAL\n"
+            "  Forex Today: US Dollar holds steady to start critical Fed week | FXStreet (07-Dec 14:32 WIB)"
+        )
+        unconfirmed_alert = (
+            "[GOLD NEWS] NEW | US Employment (NFP) | Potential Impact: UNCONFIRMED\n"
+            "  Euro holds marginal gains despite downbeat German Factory Orders | FXStreet (07-Dec 14:25 WIB)"
+        )
+        bullish_alert = (
+            "[GOLD NEWS] NEW | Fed Rate / Powell | Potential Impact: POTENTIAL BULLISH\n"
+            "  Gold surges above $3,800 after surprise Fed dovish signal | FXStreet (07-Dec 14:40 WIB)"
+        )
+        bearish_alert = (
+            "[GOLD NEWS] NEW | US Yields / Treasury | Potential Impact: POTENTIAL BEARISH\n"
+            "  US 10Y Treasury yields jump on hawkish Fed remarks | FXStreet (07-Dec 14:40 WIB)"
+        )
+        self.assertFalse(self.bot.notify_news_alert(neutral_alert))
+        self.assertFalse(self.bot.notify_news_alert(unconfirmed_alert))
+        self.assertTrue(self.bot.notify_news_alert(bullish_alert))
+        self.assertTrue(self.bot.notify_news_alert(bearish_alert))
+
+        # Jika ONLY_DIRECTIONAL=False, NEUTRAL diizinkan
+        self.cfg_state["TELEGRAM_NOTIFY_GOLD_NEWS_ONLY_DIRECTIONAL"] = False
+        self.assertTrue(self.bot.notify_news_alert(neutral_alert + " [OPT]"))
+
+        # Jika TELEGRAM_NOTIFY_GOLD_NEWS=False, semua GOLD NEWS diblokir tapi US NEWS ALERT pra-rilis tetap lolos
+        self.cfg_state["TELEGRAM_NOTIFY_GOLD_NEWS"] = False
+        self.assertFalse(self.bot.notify_news_alert(bullish_alert + " [BLOCKED]"))
+        self.assertTrue(
+            self.bot.notify_news_alert(
+                "[US NEWS ALERT] HIGH IMPACT | FOMC Statement | T-15m (HIGH ALERT)\n"
+                "RELEASE : 02:00 WIB | SOURCE: VERIFIED (Fed)"
+            )
+        )
+        self.bot._send_queue.join()
+
 
 if __name__ == "__main__":
     unittest.main()

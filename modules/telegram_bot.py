@@ -820,6 +820,12 @@ class TelegramBotService:
         clean_up = clean.upper()
         if "[US NEWS ALERT]" in clean_up and "POST-RELEASE VOLATILITY" in clean_up and not cfg.get("TELEGRAM_NOTIFY_NEWS_POST_VOLATILITY", False):
             return False
+        if "[GOLD NEWS]" in clean_up:
+            if not cfg.get("TELEGRAM_NOTIFY_GOLD_NEWS", True):
+                return False
+            if cfg.get("TELEGRAM_NOTIFY_GOLD_NEWS_ONLY_DIRECTIONAL", True):
+                if "POTENTIAL IMPACT: NEUTRAL" in clean_up or "POTENTIAL IMPACT: UNCONFIRMED" in clean_up:
+                    return False
 
         now_m = time.monotonic()
         with self._news_lock:

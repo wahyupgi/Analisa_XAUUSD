@@ -73,14 +73,15 @@ ALERT_THRESHOLDS = {
     "post_release_min": 30,               # T+0..T+30: POST-RELEASE VOLATILITY
     "min_poll_interval_sec": 15,          # interval cek kalender cepat agar pra-rilis tidak telat
     "post_release_poll_interval_sec": 60, # refresh actual/revisi pasca rilis
-    "gold_news_poll_interval_sec": 45,    # throttle evaluasi polling headline emas
+    "gold_news_poll_interval_sec": 20,    # throttle evaluasi polling headline emas
 }
 
 # Konfigurasi Gold Market News (terpisah dari kalender ekonomi; tanpa scraping ilegal)
-GOLD_NEWS_TTL = 60                        # 60 detik untuk refresh headline breaking emas
+GOLD_NEWS_TTL = 30                        # 30 detik untuk refresh headline breaking emas
 GOLD_NEWS_MAX_STALE_SECONDS = 6 * 3600    # batas keras stale cache headline
 GOLD_NEWS_MAX_AGE_HOURS = 72              # filter artikel lebih lama dari 72 jam
-GOLD_NEWS_ALERT_MAX_AGE_HOURS = 6         # alert monitor hanya untuk berita baru (<=6 jam)
+GOLD_NEWS_ALERT_MAX_AGE_HOURS = 6         # batas historis cache artikel
+GOLD_NEWS_ALERT_MAX_AGE_MINUTES = 15.0    # alert monitor hanya untuk breaking news (<=15 menit)
 GOLD_NEWS_REFRESH_DEADLINE = 18           # batas total satu siklus refresh headline (detik)
 GOLD_NEWS_FAIL_BACKOFF = 120              # jeda minimal antar refresh headline yang gagal
 GOLD_NEWS_MAX_STORED = 40                 # batas artikel disimpan di cache
@@ -2541,6 +2542,22 @@ def _iso_wib_str(iso_str, fmt="%Y-%m-%d %H:%M WIB"):
         return "N/A"
 
 
+def _get_gold_news_alert_max_age_minutes() -> float:
+    """Ambil batas usia maksimal artikel breaking Gold News (menit) dari konfigurasi live / env."""
+    try:
+        from modules.config import get_telegram_config
+        val = float((get_telegram_config() or {}).get("TELEGRAM_GOLD_NEWS_MAX_AGE_MINUTES", GOLD_NEWS_ALERT_MAX_AGE_MINUTES))
+        return max(1.0, val)
+    except Exception:
+        try:
+            env_val = os.environ.get("TELEGRAM_GOLD_NEWS_MAX_AGE_MINUTES")
+            if env_val is not None and str(env_val).strip() != "":
+                return max(1.0, float(env_val))
+        except Exception:
+            pass
+    return float(GOLD_NEWS_ALERT_MAX_AGE_MINUTES)
+
+
 # ------------------------------------------------------------------ shared Smart News Alert Engine
 class NewsAlertEngine:
     """
@@ -2728,7 +2745,9 @@ class NewsAlertEngine:
         gold_new_alerts = []
         gold_active_alerts = []
 
-        # Kandidat alert: hanya VERIFIED, relevan, dan cukup baru (<= GOLD_NEWS_ALERT_MAX_AGE_HOURS)
+        # Kandidat alert: hanya VERIFIED, relevan, dan benar-benar baru (<= TELEGRAM_GOLD_NEWS_MAX_AGE_MINUTES)
+        max_age_min = _get_gold_news_alert_max_age_minutes()
+        now_cmp = now if getattr(now, "tzinfo", None) is not None else now.replace(tzinfo=timezone.utc)
         fresh_candidates = []
         for a in arts:
             if a.get("integrity_status") != "VERIFIED":
@@ -2739,10 +2758,13 @@ class NewsAlertEngine:
             if not pub_ts:
                 continue
             try:
-                age_h = (now - datetime.fromisoformat(pub_ts)).total_seconds() / 3600.0
+                pub_dt = datetime.fromisoformat(str(pub_ts).replace("Z", "+00:00"))
+                if pub_dt.tzinfo is None:
+                    pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                age_min = (now_cmp - pub_dt).total_seconds() / 60.0
             except Exception:
                 continue
-            if age_h > GOLD_NEWS_ALERT_MAX_AGE_HOURS:
+            if age_min > max_age_min:
                 continue
             fresh_candidates.append(a)
         fresh_candidates.sort(
@@ -2755,12 +2777,11 @@ class NewsAlertEngine:
         )
 
         if not self._gold_initialized:
-            # Pada siklus pertama, tampilkan maks GOLD_NEWS_MAX_ALERTS_PER_CYCLE berita paling baru/relevan
-            # dan tandai seluruh artikel saat ini sebagai seen agar tidak spam pada siklus berikutnya.
+            # Pada siklus pertama (startup/restart), seed seluruh artikel saat ini sebagai seen
+            # secara diam-diam (tanpa mem-blast gold_new_alerts) agar berita lama/pasca-rilis
+            # tidak dikirim ulang sebagai [GOLD NEWS] NEW ke Telegram.
             for a in fresh_candidates[:GOLD_NEWS_MAX_ALERTS_PER_CYCLE]:
-                msg = self._format_gold_alert(a, is_update=False)
-                gold_new_alerts.append(msg)
-                gold_active_alerts.append(msg)
+                gold_active_alerts.append(self._format_gold_alert(a, is_update=False))
             for a in arts:
                 dk = a.get("canonical_url") or a.get("article_id")
                 if dk:

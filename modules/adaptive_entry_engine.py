@@ -802,6 +802,56 @@ def _amd_early_pending_hold(
     return None
 
 
+def _evaluate_zone_orderflow(
+    zone: Zone,
+    df_m5_closed: Optional[pd.DataFrame],
+    touch: Dict[str, Any],
+    conf: Dict[str, Any],
+    mt5_api: Any = None,
+    symbol: str = SYMBOL,
+    ticks: Any = None,
+    current_price: float = 0.0,
+) -> Optional[Dict[str, Any]]:
+    """
+    Evaluasi Order Flow Proxy (Tick Delta + Absorption + Velocity + Volume Profile) secara non-blocking.
+    Hanya mengambil live tick MT5 ketika harga sudah mendekati/menyentuh zona untuk menjaga performa.
+    """
+    try:
+        from modules.config import get_orderflow_config
+        from modules.orderflow_proxy import analyze_orderflow_proxy
+
+        of_cfg = dict(get_orderflow_config())
+        of_cfg.update({k: v for k, v in (conf or {}).items() if str(k).startswith("ORDERFLOW_")})
+        if not bool(of_cfg.get("ORDERFLOW_ENGINE_ENABLED", True)):
+            return None
+
+        active_dist = float(of_cfg.get("ORDERFLOW_ACTIVE_DISTANCE_USD", 8.0))
+        exec_dist = float((touch or {}).get("exec_distance") or 999.0)
+        allow_fetch = bool(
+            ticks is None
+            and mt5_api is not None
+            and (
+                bool((touch or {}).get("touched"))
+                or bool((touch or {}).get("is_approaching"))
+                or exec_dist <= active_dist
+            )
+        )
+        atr_ref = float((touch or {}).get("atr5") or getattr(zone, "atr_value", 0.0) or 0.0)
+        return analyze_orderflow_proxy(
+            zone=zone,
+            ticks=ticks,
+            df_m5_closed=df_m5_closed,
+            mt5_api=mt5_api,
+            symbol=symbol,
+            current_price=current_price,
+            atr_ref=atr_ref,
+            allow_mt5_fetch=allow_fetch,
+            cfg=of_cfg,
+        )
+    except Exception:
+        return None
+
+
 def evaluate_entry_paths_for_zone(
     zone_in: Any,
     frames: Optional[Dict[str, pd.DataFrame]],
@@ -820,6 +870,8 @@ def evaluate_entry_paths_for_zone(
     preferred_mode: str = "ADAPTIVE",
     cfg: Optional[Dict[str, Any]] = None,
     force_market_confirmation: bool = False,
+    mt5_api: Any = None,
+    ticks: Any = None,
 ) -> Dict[str, Any]:
     """
     Evaluasi terpadu 3 jalur entry yang saling melengkapi & eksklusif pada satu zona:
@@ -851,17 +903,49 @@ def evaluate_entry_paths_for_zone(
     early_en = bool(conf.get("EARLY_PENDING_ENABLED", True))
     wait_confirm_only = bool(force_market_confirmation or is_grade_a_wait_confirm_zone(zone, cfg=conf))
 
-    # Guard Session + PO3/AMD: menahan EARLY_PENDING (pra-sentuh) & entry buta tanpa trigger M5 saat fase berlawanan / likuiditas terbuka.
-    # Ketika zona sudah tersentuh dan muncul minimal 1 trigger M5 valid (ADAPTIVE_ENTRY / CONFIRMED_ENTRY), eksekusi tetap langsung jalan!
+    # Evaluasi Order Flow Proxy (Tick Delta / Absorption / Burst Guard + Volume Profile)
+    of_eval = _evaluate_zone_orderflow(
+        zone,
+        df_m5_closed=df_m5_closed,
+        touch=touch,
+        conf=conf,
+        mt5_api=mt5_api,
+        symbol=str(getattr(zone, "symbol", "") or conf.get("SYMBOL") or SYMBOL),
+        ticks=ticks,
+        current_price=current_price,
+    )
+    of_trigger_ok = bool(
+        bool(conf.get("ORDERFLOW_TRIGGER_ENABLED", True))
+        and isinstance(of_eval, dict)
+        and of_eval.get("trigger_valid")
+    )
+
+    # Guard Session + PO3/AMD + Order Flow Burst: menahan EARLY_PENDING (pra-sentuh) & entry buta tanpa konfirmasi.
+    # Ketika zona sudah tersentuh dan muncul minimal 1 trigger M5 / Order Flow valid, eksekusi tetap langsung jalan!
     amd_hold: Optional[Dict[str, Any]] = None
+    of_hold: Optional[Dict[str, Any]] = None
     if (
         (early_en or bool(conf.get("AUTO_LOOSE_MODE", False)))
         and (not wait_confirm_only)
         and pref_u not in ("CONFIRMED", "CONFIRMED_ENTRY")
         and (not triggers.get("any_valid"))
         and (not triggers.get("confirmed_valid"))
+        and (not of_trigger_ok)
     ):
         amd_hold = _amd_early_pending_hold(zone, df_m5_closed, conf, frames=frames)
+        if (
+            bool(conf.get("ORDERFLOW_EARLY_PENDING_GUARD_ENABLED", True))
+            and isinstance(of_eval, dict)
+            and of_eval.get("hold_early_pending")
+        ):
+            of_hold = {
+                "reason_code": "ORDERFLOW_OPPOSING_BURST",
+                "reason": str(
+                    of_eval.get("hold_reason")
+                    or "OrderFlow burst melawan zona tanpa penyerapan — tahan limit & tunggu konfirmasi"
+                ),
+            }
+    early_hold = amd_hold or of_hold
 
     # Kasus 0: Market sedang Konflik / Sideways (HTF_CONFLICT) & mode Mid-Zone 50% Limit diaktifkan ->
     # Pasang BUY/SELL LIMIT presisi tepat di tengah-tengah zona (50%) dengan SL & TP tipis di luar ujung zona!
@@ -870,7 +954,7 @@ def evaluate_entry_paths_for_zone(
         bool(conf.get("CONFLICT_MIDZONE_LIMIT_ENABLED", False))
         and (not wait_confirm_only)
         and early_en
-        and (amd_hold is None)
+        and (early_hold is None)
         and pref_u not in ("CONFIRMED", "CONFIRMED_ENTRY")
         and is_conflict_or_sideways_market(
             direction=direction,
@@ -904,6 +988,7 @@ def evaluate_entry_paths_for_zone(
                     "touch": touch,
                     "triggers": triggers,
                     "trigger_passed": True,
+                    "orderflow": of_eval,
                     "reason_code": REASON_OK,
                     "reason_text": (
                         f"Market konflik/sideways: {ord_type_mz} presisi di tengah zona 50% ({mid_px:.2f}), "
@@ -939,6 +1024,7 @@ def evaluate_entry_paths_for_zone(
                     "touch": touch,
                     "triggers": triggers,
                     "trigger_passed": False,
+                    "orderflow": of_eval,
                     "reason_code": REASON_PRICE_LEFT_ENTRY_RANGE,
                     "reason_text": f"Harga ({ref_mkt_mz:.2f}) sudah melewati titik tengah zona ({mid_px:.2f}) — hindari entry di akhir zona",
                     "levels": {
@@ -979,13 +1065,14 @@ def evaluate_entry_paths_for_zone(
     defer_loose_edge_to_limit = (
         (loose_mode_active or is_two_stage_zone)
         and (not wait_confirm_only)
-        and (amd_hold is None)
+        and (early_hold is None)
         and touch["touched"]
         and ((not touch["left_entry_range"]) or can_rearm_limit_outside_zone)
         and early_en
         and pref_u not in ("CONFIRMED", "CONFIRMED_ENTRY")
         and (not triggers["any_valid"])
         and (not triggers["confirmed_valid"])
+        and (not of_trigger_ok)
         and limit_still_ahead
     )
 
@@ -1001,6 +1088,7 @@ def evaluate_entry_paths_for_zone(
                 "direction": direction,
                 "touch": touch,
                 "triggers": triggers,
+                "orderflow": of_eval,
                 "trigger_passed": False,
                 "reason_code": REASON_PRICE_LEFT_ENTRY_RANGE,
                 "reason_text": (
@@ -1018,6 +1106,18 @@ def evaluate_entry_paths_for_zone(
             opposing_zones=opposing_zones, snr_context=snr_context, existing_plan=existing_plan, cfg=conf,
         )
 
+        eff_triggers = dict(triggers)
+        eff_triggers["details"] = dict(triggers.get("details") or {})
+        eff_triggers["matched_triggers"] = list(triggers.get("matched_triggers") or [])
+        if of_trigger_ok and isinstance(of_eval, dict):
+            of_trig_name = str(of_eval.get("trigger_name") or "VALID ORDERFLOW ABSORPTION")
+            eff_triggers["valid_orderflow"] = True
+            eff_triggers["details"]["ORDERFLOW"] = of_eval
+            if of_trig_name not in eff_triggers["matched_triggers"]:
+                eff_triggers["matched_triggers"].append(of_trig_name)
+        else:
+            eff_triggers["valid_orderflow"] = False
+
         # Jika user memilih fokus CONFIRMED saja (atau ADAPTIVE dimatikan), wajib syarat CONFIRMED_ENTRY
         if pref_u in ("CONFIRMED", "CONFIRMED_ENTRY") and confirmed_en and not adaptive_en:
             trig_ok = bool(triggers["confirmed_valid"])
@@ -1026,20 +1126,25 @@ def evaluate_entry_paths_for_zone(
             trig_ok = bool(triggers["confirmed_valid"])
             chosen_mode = "CONFIRMED_ENTRY"
         else:
-            # Default: ADAPTIVE_ENTRY sebagai jalur utama!
+            # Default: ADAPTIVE_ENTRY sebagai jalur utama (OR logic: M5 triggers ATAU Order Flow Absorption/Delta Shift)!
             # (Bila seluruh syarat CONFIRMED_ENTRY juga sekaligus terpenuhi & ADAPTIVE dimatikan, fallback ke CONFIRMED_ENTRY)
             if adaptive_en and triggers["any_valid"]:
                 trig_ok = True
                 chosen_mode = "ADAPTIVE_ENTRY"
+            elif adaptive_en and of_trigger_ok and isinstance(of_eval, dict):
+                trig_ok = True
+                chosen_mode = "ADAPTIVE_ENTRY"
+                eff_triggers["any_valid"] = True
+                eff_triggers["primary_trigger"] = str(of_eval.get("trigger_name") or "VALID ORDERFLOW ABSORPTION")
             elif confirmed_en and triggers["confirmed_valid"]:
                 trig_ok = True
                 chosen_mode = "CONFIRMED_ENTRY"
             else:
                 # LOOSE MODE: hanya eksekusi market tanpa trigger M5 bila harga sudah masuk minimal sedalam target limit zona
-                # KECUALI pada zona Grade A / A+ / 80+ / 90+ (`wait_confirm_only`) atau saat `amd_hold` aktif, WAJIB menunggu konfirmasi M5 close!
+                # KECUALI pada zona Grade A / A+ / 80+ / 90+ (`wait_confirm_only`) atau saat `early_hold` aktif, WAJIB menunggu konfirmasi M5 close / Order Flow!
                 min_in_px = zone_limit_px
                 deep_enough = (touch["exec_price"] <= min_in_px + 1e-6) if demand else (touch["exec_price"] >= min_in_px - 1e-6)
-                trig_ok = bool(loose_mode_active and deep_enough and (not wait_confirm_only) and (amd_hold is None))
+                trig_ok = bool(loose_mode_active and deep_enough and (not wait_confirm_only) and (early_hold is None))
                 chosen_mode = "ADAPTIVE_ENTRY" if adaptive_en else "CONFIRMED_ENTRY"
 
         return {
@@ -1048,27 +1153,28 @@ def evaluate_entry_paths_for_zone(
             "order_type": f"{direction} MARKET",
             "direction": direction,
             "touch": touch,
-            "triggers": triggers,
+            "triggers": eff_triggers,
+            "orderflow": of_eval,
             "trigger_passed": trig_ok,
-            "amd_guard": amd_hold if not trig_ok else None,
+            "amd_guard": early_hold if not trig_ok else None,
             "reason_code": (
                 REASON_OK
                 if trig_ok
-                else (amd_hold["reason_code"] if amd_hold else REASON_WAIT_TRIGGER)
+                else (early_hold["reason_code"] if early_hold else REASON_WAIT_TRIGGER)
             ),
             "reason_text": (
-                f"Trigger {triggers['primary_trigger']} terkonfirmasi"
-                if (trig_ok and triggers["any_valid"])
+                f"Trigger {eff_triggers['primary_trigger']} terkonfirmasi"
+                if (trig_ok and eff_triggers["any_valid"])
                 else (
                     f"LOOSE MODE: Harga masuk area tengah zona ({touch['exec_price']:.2f})"
                     if trig_ok
                     else (
-                        amd_hold["reason"]
-                        if amd_hold
+                        early_hold["reason"]
+                        if early_hold
                         else (
-                            f"Zona Grade {zone.grade or 'A'} ({zone.score:.1f}) tersentuh — menunggu minimal 1 konfirmasi M5 close untuk eksekusi {chosen_mode}"
+                            f"Zona Grade {zone.grade or 'A'} ({zone.score:.1f}) tersentuh — menunggu minimal 1 konfirmasi M5/OrderFlow untuk eksekusi {chosen_mode}"
                             if wait_confirm_only
-                            else f"Zona tersentuh; menunggu minimal 1 trigger {chosen_mode} valid pada M5 close"
+                            else f"Zona tersentuh; menunggu minimal 1 trigger {chosen_mode} valid pada M5/OrderFlow"
                         )
                     )
                 )
@@ -1078,7 +1184,7 @@ def evaluate_entry_paths_for_zone(
 
     # Kasus 2: Harga belum menyentuh area tengah zona -> Evaluasi EARLY_PENDING (BUY LIMIT / SELL LIMIT di area tengah zona)
     # Zona Grade A / A+ / 80+ / 90+ (`wait_confirm_only`) melewati Order Limit agar menunggu harga menjemput + konfirmasi M5!
-    if early_en and (not wait_confirm_only) and (amd_hold is None) and pref_u not in ("CONFIRMED", "CONFIRMED_ENTRY"):
+    if early_en and (not wait_confirm_only) and (early_hold is None) and pref_u not in ("CONFIRMED", "CONFIRMED_ENTRY"):
         pending_plan = plan_pending_order(
             zone,
             current_price=current_price,
@@ -1183,6 +1289,7 @@ def evaluate_entry_paths_for_zone(
                 "direction": direction,
                 "touch": touch,
                 "triggers": triggers,
+                "orderflow": of_eval,
                 "trigger_passed": True,
                 "reason_code": REASON_OK,
                 "reason_text": f"Limit order {int(round(eff_limit_depth * 100))}% dalam zona ({limit_entry:.2f}) siap dieksekusi",
@@ -1212,6 +1319,7 @@ def evaluate_entry_paths_for_zone(
             "direction": direction,
             "touch": touch,
             "triggers": triggers,
+            "orderflow": of_eval,
             "trigger_passed": False,
             "reason_code": REASON_ZONE_TOO_FAR if too_far else REASON_WAIT_ZONE_TOUCH,
             "reason_text": rej_p if too_far else f"Menunggu harga menyentuh zona {zone.price_low:.2f}-{zone.price_high:.2f}",
@@ -1237,17 +1345,18 @@ def evaluate_entry_paths_for_zone(
         "direction": direction,
         "touch": touch,
         "triggers": triggers,
+        "orderflow": of_eval,
         "trigger_passed": False,
         "reason_code": (
             REASON_ZONE_TOO_FAR if is_far_z
-            else (amd_hold["reason_code"] if amd_hold else REASON_WAIT_ZONE_TOUCH)
+            else (early_hold["reason_code"] if early_hold else REASON_WAIT_ZONE_TOUCH)
         ),
-        "amd_guard": None if is_far_z else amd_hold,
+        "amd_guard": None if is_far_z else early_hold,
         "reason_text": (
             f"Zona {zone.price_low:.2f}-{zone.price_high:.2f} terlalu jauh ({float(touch.get('exec_distance') or 0.0):.2f} USD)"
             if is_far_z
             else (
-                amd_hold["reason"] if amd_hold else (
+                early_hold["reason"] if early_hold else (
                     f"Zona Grade {zone.grade or 'A'} ({zone.score:.1f}) tanpa Order Limit — menunggu harga menjemput zona "
                     f"{zone.price_low:.2f}-{zone.price_high:.2f} + konfirmasi M5"
                     if wait_confirm_only

@@ -3153,11 +3153,23 @@ def format_smart_monitor_dashboard_with_meta(cycle_result, recent_events=None):
         or ((cycle.get("auto_execution") or {}).get("impulse_orderflow") if isinstance(cycle.get("auto_execution"), dict) else None)
     )
     _imp_dash_txt = str(_imp_dash.get("summary_text") or "").strip() if (isinstance(_imp_dash, dict) and _imp_dash.get("detected")) else ""
+    _of_dash_raw = str(
+        ((((cycle.get("auto_execution") or {}).get("best_evaluation") or {}).get("market_bias") or {}).get("ORDERFLOW") or "")
+        if isinstance(cycle.get("auto_execution"), dict) else ""
+    ).strip()
+    _of_dash_txt = "" if _of_dash_raw in ("", "-") else _of_dash_raw
+    _prob_dash_raw = str(
+        ((((cycle.get("auto_execution") or {}).get("best_evaluation") or {}).get("market_bias") or {}).get("PROBABILITY") or "")
+        if isinstance(cycle.get("auto_execution"), dict) else ""
+    ).strip()
+    _prob_dash_txt = "" if _prob_dash_raw in ("", "-") else _prob_dash_raw
     body_lines = [
         dash_div,
         *wrap_dashboard_field(" MARKET BIAS : ", f"H4={h4} {h1_dir_dash} {m30_dir_dash} M5={m5}", term_w, max_lines=None),
         *(wrap_dashboard_field(" SESSION/AMD : ", amd_dash_line, term_w, max_lines=None) if amd_dash_line else []),
         *(wrap_dashboard_field(" IMPULSE FLOW: ", _imp_dash_txt, term_w, max_lines=None) if _imp_dash_txt else []),
+        *(wrap_dashboard_field(" ORDERFLOW   : ", _of_dash_txt, term_w, max_lines=None) if _of_dash_txt else []),
+        *(wrap_dashboard_field(" PROB / EV   : ", _prob_dash_txt, term_w, max_lines=None) if _prob_dash_txt else []),
         *wrap_dashboard_field(" ENTRY STATUS: ", entry_status_dash, term_w, max_lines=None),
         *_tp_dash_lines,
         *(wrap_dashboard_field(" PENDING PLAN: ", _pend_txt_d, term_w, max_lines=None) if (_pend_txt_d and not _pend_same_dash) else []),

@@ -3558,7 +3558,7 @@ def classify_zone_relevance(
     is_aligned = (htf_u == "BULLISH" and z_type == "DEMAND") or (htf_u == "BEARISH" and z_type == "SUPPLY")
     is_counter = (htf_u == "BULLISH" and z_type == "SUPPLY") or (htf_u == "BEARISH" and z_type == "DEMAND")
     h1_conflict = (htf_u == "BULLISH" and h1_u == "BEARISH") or (htf_u == "BEARISH" and h1_u == "BULLISH")
-    m30_bad = m30_u in ("CONFLICT", "INVALID", "WEAK")
+    m30_bad = any(tok in m30_u for tok in ("CONFLICT", "INVALID", "WEAK", "OPPOSING"))
     score = float(zd.get("score", 0.0) or 0.0)
     fresh = str(zd.get("freshness", "FRESH")).upper()
     has_fvg = bool(zd.get("fvg_confirmation"))
@@ -7418,9 +7418,19 @@ def plan_pending_order(
         or d_val_res > LOW_RISK_MAX_DISTANCE_PT
     )
 
+    m30_u_p = str(m30_status or "").strip().upper()
+    m30_is_conflict_p = ("CONFLICT" in m30_u_p) or ("OPPOSING" in m30_u_p)
+    m30_is_invalid_p = ("INVALID" in m30_u_p)
+    m30_is_weak_p = ("WEAK" in m30_u_p)
+    m30_is_confirmed_p = (
+        ("CONFIRMED" in m30_u_p)
+        and ("UNCONFIRMED" not in m30_u_p)
+        and not (m30_is_conflict_p or m30_is_invalid_p or m30_is_weak_p)
+    )
+
     # Jangan memaksakan pending pada zona M5 murni bila struktur H1/M30 atau freshness tidak mendukung
     if _is_pure_m5_tf(str(getattr(zone, "timeframe", "") or "")) and htf_bias is not None:
-        if z_fresh != "FRESH" or (m30_status is not None and m30_status != "CONFIRMED") or (h1_chk is not None and h1_chk != htf_bias):
+        if z_fresh != "FRESH" or (m30_status is not None and not m30_is_confirmed_p) or (h1_chk is not None and h1_chk != htf_bias):
             res["status"] = "WAIT"
             res["early_pending_status"] = "WAIT"
             res["rejection_reason"] = "Zona M5 membutuhkan struktur H4/H1 searah, momentum M30 CONFIRMED, dan status FRESH untuk pending intraday"
@@ -7428,17 +7438,17 @@ def plan_pending_order(
 
     # 4. Filter Momentum M30
     if m30_status is not None:
-        if m30_status == "CONFLICT":
+        if m30_is_conflict_p:
             res["status"] = "CONFLICT"
             res["early_pending_status"] = "CONFLICT"
             res["rejection_reason"] = "Momentum M30 berlawanan dengan arah setup"
             return res
-        if m30_status == "INVALID":
+        if m30_is_invalid_p:
             res["status"] = "INVALID"
             res["early_pending_status"] = "INVALID"
             res["rejection_reason"] = "Data atau struktur M30 invalid"
             return res
-        if m30_status == "WEAK":
+        if m30_is_weak_p:
             res["status"] = "WEAK"
             res["early_pending_status"] = "WEAK"
             res["rejection_reason"] = "Momentum M30 lemah / ranging"

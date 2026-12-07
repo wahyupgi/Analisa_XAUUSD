@@ -915,6 +915,14 @@ def _build_auto_trading_config() -> dict:
         "STRONG_ZONE_MIN_DISPLACEMENT_ATR": _env_cfg("STRONG_ZONE_MIN_DISPLACEMENT_ATR", 1.5, float),
         "STRONG_ZONE_BLOCK_CHOPPY_BASE": _env_cfg("STRONG_ZONE_BLOCK_CHOPPY_BASE", True, bool),
         "SND_PATTERN_ENABLED": _env_cfg("SND_PATTERN_ENABLED", True, bool),
+        "ORDERFLOW_ENGINE_ENABLED": _env_cfg("ORDERFLOW_ENGINE_ENABLED", True, bool),
+        "ORDERFLOW_TRIGGER_ENABLED": _env_cfg("ORDERFLOW_TRIGGER_ENABLED", True, bool),
+        "ORDERFLOW_EARLY_PENDING_GUARD_ENABLED": _env_cfg("ORDERFLOW_EARLY_PENDING_GUARD_ENABLED", True, bool),
+        "PROBABILITY_ENGINE_ENABLED": _env_cfg("PROBABILITY_ENGINE_ENABLED", True, bool),
+        "PROBABILITY_EV_GATE_ENABLED": _env_cfg("PROBABILITY_EV_GATE_ENABLED", False, bool),
+        "PROBABILITY_EV_LOT_CAP_ENABLED": _env_cfg("PROBABILITY_EV_LOT_CAP_ENABLED", True, bool),
+        "PROBABILITY_MIN_CALIBRATED_SAMPLES": max(5, _env_cfg("PROBABILITY_MIN_CALIBRATED_SAMPLES", 20, int)),
+        "PROBABILITY_MIN_EV_R": _env_cfg("PROBABILITY_MIN_EV_R", 0.0, float),
     }
 
 
@@ -965,6 +973,47 @@ def get_amd_config() -> dict:
         "AMD_DIST_MIN_ATR": _env_cfg("AMD_DIST_MIN_ATR", 1.5, float),               # progres distribusi minimal (x ATR)
         "AMD_MAX_EVENT_AGE_BARS": _env_cfg("AMD_MAX_EVENT_AGE_BARS", 48, int),      # event lebih tua dianggap basi
         "AMD_LIQUIDITY_NEAR_ATR": _env_cfg("AMD_LIQUIDITY_NEAR_ATR", 1.0, float),   # likuiditas "tepat di balik zona"
+    }
+
+
+# =============================================================================
+# ORDER FLOW PROXY ENGINE (modules/orderflow_proxy.py) — MT5 Tick + Volume Profile
+# =============================================================================
+def get_orderflow_config() -> dict:
+    """Konfigurasi Order Flow Proxy berbasis Tick MT5 & Volume Profile (membaca .env secara live)."""
+    return {
+        "ORDERFLOW_ENGINE_ENABLED": _env_cfg("ORDERFLOW_ENGINE_ENABLED", True, bool),
+        "ORDERFLOW_TRIGGER_ENABLED": _env_cfg("ORDERFLOW_TRIGGER_ENABLED", True, bool),
+        "ORDERFLOW_EARLY_PENDING_GUARD_ENABLED": _env_cfg("ORDERFLOW_EARLY_PENDING_GUARD_ENABLED", True, bool),
+        "ORDERFLOW_TICK_WINDOW_SECONDS": max(15, _env_cfg("ORDERFLOW_TICK_WINDOW_SECONDS", 60, int)),
+        "ORDERFLOW_BASELINE_WINDOW_SECONDS": max(60, _env_cfg("ORDERFLOW_BASELINE_WINDOW_SECONDS", 300, int)),
+        "ORDERFLOW_TICK_CACHE_SECONDS": max(0.2, _env_cfg("ORDERFLOW_TICK_CACHE_SECONDS", 2.0, float)),
+        "ORDERFLOW_ACTIVE_DISTANCE_USD": max(1.0, _env_cfg("ORDERFLOW_ACTIVE_DISTANCE_USD", 8.0, float)),
+        "ORDERFLOW_MIN_TICKS": max(10, _env_cfg("ORDERFLOW_MIN_TICKS", 25, int)),
+        "ORDERFLOW_ABSORPTION_MIN_VEL_RATIO": max(1.0, _env_cfg("ORDERFLOW_ABSORPTION_MIN_VEL_RATIO", 1.35, float)),
+        "ORDERFLOW_ABSORPTION_MAX_EFFICIENCY": min(0.90, max(0.15, _env_cfg("ORDERFLOW_ABSORPTION_MAX_EFFICIENCY", 0.45, float))),
+        "ORDERFLOW_TAKEOVER_DELTA_RATIO": min(0.80, max(0.05, _env_cfg("ORDERFLOW_TAKEOVER_DELTA_RATIO", 0.20, float))),
+        "ORDERFLOW_BURST_VELOCITY_RATIO": max(1.2, _env_cfg("ORDERFLOW_BURST_VELOCITY_RATIO", 2.2, float)),
+        "ORDERFLOW_BURST_DELTA_RATIO": min(0.95, max(0.25, _env_cfg("ORDERFLOW_BURST_DELTA_RATIO", 0.55, float))),
+        "ORDERFLOW_VP_LOOKBACK_BARS": max(20, _env_cfg("ORDERFLOW_VP_LOOKBACK_BARS", 72, int)),
+    }
+
+
+# =============================================================================
+# PROBABILITY & EXPECTED VALUE ENGINE (modules/probability_engine.py)
+# =============================================================================
+def get_probability_config() -> dict:
+    """Konfigurasi Probability, Bayesian Shrinkage, Cost-Adjusted EV & Risk of Ruin (membaca .env secara live)."""
+    return {
+        "PROBABILITY_ENGINE_ENABLED": _env_cfg("PROBABILITY_ENGINE_ENABLED", True, bool),
+        "PROBABILITY_EV_GATE_ENABLED": _env_cfg("PROBABILITY_EV_GATE_ENABLED", False, bool),
+        "PROBABILITY_EV_LOT_CAP_ENABLED": _env_cfg("PROBABILITY_EV_LOT_CAP_ENABLED", True, bool),
+        "PROBABILITY_MIN_CALIBRATED_SAMPLES": max(5, _env_cfg("PROBABILITY_MIN_CALIBRATED_SAMPLES", 20, int)),
+        "PROBABILITY_MIN_EV_R": _env_cfg("PROBABILITY_MIN_EV_R", 0.0, float),
+        "PROBABILITY_PRIOR_WINRATE": min(0.75, max(0.20, _env_cfg("PROBABILITY_PRIOR_WINRATE", 0.44, float))),
+        "PROBABILITY_PRIOR_STRENGTH": max(3.0, _env_cfg("PROBABILITY_PRIOR_STRENGTH", 12.0, float)),
+        "PROBABILITY_KELLY_FRACTION": min(1.0, max(0.05, _env_cfg("PROBABILITY_KELLY_FRACTION", 0.25, float))),
+        "PROBABILITY_JOURNAL_PATH": _env_cfg("PROBABILITY_JOURNAL_PATH", FILE_JURNAL_AUTO_EXECUTION, str),
     }
 
 

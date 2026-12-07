@@ -712,6 +712,8 @@ def validate_trade_candidate(
         preferred_mode=eff_entry_pref,
         cfg=conf,
         force_market_confirmation=is_stage2_scale_in,
+        mt5_api=mt5_api,
+        ticks=snap.get("ticks"),
     )
 
     chosen_entry_mode = str(path_eval["entry_mode"])
@@ -783,6 +785,37 @@ def validate_trade_candidate(
     except Exception:
         amd_summary = "-"
 
+    of_eval = path_eval.get("orderflow") if isinstance(path_eval.get("orderflow"), dict) else None
+    of_summary = "-"
+    if of_eval is not None:
+        try:
+            from modules.orderflow_proxy import format_orderflow_summary
+            of_summary = format_orderflow_summary(of_eval, detailed=False)
+        except Exception:
+            of_summary = "-"
+
+    want_bias_p = "BULLISH" if direction == "BUY" else "BEARISH"
+    prob_eval: Dict[str, Any] = {"available": False, "ev_gate_blocked": False, "ev_lot_cap_active": False, "summary_text": "-"}
+    try:
+        from modules.probability_engine import evaluate_setup_probability
+        prob_eval = evaluate_setup_probability(
+            zone=zone,
+            entry_mode=chosen_sub_mode or chosen_entry_mode,
+            entry_price=planned_entry,
+            sl_price=sl_px,
+            tp_price=tp1_px,
+            spread=spread,
+            htf_aligned=(h4_bias == want_bias_p and not has_htf_conflict),
+            h1_neutral=("NETRAL" in h1_bias or "NEUTRAL" in h1_bias),
+            trigger_name=triggers.get("primary_trigger", "NONE"),
+            orderflow=of_eval,
+            session_label=amd_summary,
+            actual_rr=planned_rr,
+            cfg=conf,
+        )
+    except Exception:
+        prob_eval = {"available": False, "ev_gate_blocked": False, "ev_lot_cap_active": False, "summary_text": "-"}
+
     market_bias = {
         "direction": direction,
         "H4": h4_bias,
@@ -790,6 +823,8 @@ def validate_trade_candidate(
         "M30": m30_status,
         "M5": triggers["primary_trigger"] if triggers["any_valid"] else ("ZONE TOUCHED" if touch["touched"] else "WAITING"),
         "SESSION_AMD": amd_summary,
+        "ORDERFLOW": of_summary,
+        "PROBABILITY": str(prob_eval.get("summary_text") or "-"),
     }
 
     # Cek apakah setup ini memang SUDAH berstatus ORDER_PLACED / POSITION_ACTIVE pada broker
@@ -868,6 +903,8 @@ def validate_trade_candidate(
             "zone_quality": qual_lbl,
             "touch": touch,
             "triggers": triggers,
+            "orderflow": of_eval,
+            "probability": prob_eval,
             "entry_mode": chosen_entry_mode,
             "sub_mode": chosen_sub_mode,
             "target_lot": t_lot,
@@ -1056,7 +1093,7 @@ def validate_trade_candidate(
             )
         if p_code == REASON_PRICE_LEFT_ENTRY_RANGE:
             return _build_result(STATE_BLOCKED, REASON_PRICE_LEFT_ENTRY_RANGE, p_msg, val_chk="BLOCKED")
-        is_amd_hold = p_code in ("AMD_COUNTER_PHASE", "AMD_LIQUIDITY_EXPOSED")
+        is_amd_hold = p_code in ("AMD_COUNTER_PHASE", "AMD_LIQUIDITY_EXPOSED", "ORDERFLOW_OPPOSING_BURST")
         if touch["touched"]:
             return _build_result(STATE_WAIT_TRIGGER, p_code if is_amd_hold else REASON_WAIT_TRIGGER, p_msg, val_chk="WAIT")
         if touch["is_approaching"]:
@@ -1071,6 +1108,7 @@ def validate_trade_candidate(
         "liquidity_sweep_origin": zone.liquidity_sweep_status,
         "displacement_atr": zone.displacement_strength,
         "new_fvg_required": not bool(conf.get("ALLOW_ENTRY_WITHOUT_NEW_FVG", True)),
+        "orderflow": of_eval,
     }
 
     # =========================================================================
@@ -1136,6 +1174,46 @@ def validate_trade_candidate(
     )
     zone_quality_lbl = classify_zone_quality_label(zone, strong_zone_validated=strong_val["passed"], cfg=conf)
 
+    # Evaluasi Probabilitas & Expected Value (EV) dengan level SL/TP tervalidasi
+    try:
+        from modules.probability_engine import evaluate_setup_probability
+        prob_eval = evaluate_setup_probability(
+            zone=zone,
+            entry_mode=chosen_sub_mode or chosen_entry_mode,
+            entry_price=sl_tp_res["entry"],
+            sl_price=sl_tp_res["sl"],
+            tp_price=sl_tp_res["tp1"],
+            spread=spread,
+            htf_aligned=dir_ok,
+            h1_neutral=("NETRAL" in h1_bias or "NEUTRAL" in h1_bias),
+            trigger_name=triggers.get("primary_trigger", "NONE"),
+            orderflow=of_eval,
+            session_label=amd_summary,
+            actual_rr=actual_rr,
+            cfg=conf,
+        )
+        market_bias["PROBABILITY"] = str(prob_eval.get("summary_text") or "-")
+    except Exception:
+        pass
+    supporting_confluence["probability"] = prob_eval
+
+    if prob_eval.get("ev_gate_blocked"):
+        return _build_result(
+            STATE_BLOCKED,
+            "NEGATIVE_EXPECTED_VALUE",
+            (
+                f"Expected Value terkalibrasi negatif ({float(prob_eval.get('ev_r', 0.0)):+.3f}R < "
+                f"{float(conf.get('PROBABILITY_MIN_EV_R', 0.0)):+.2f}R; "
+                f"Pwin={float(prob_eval.get('p_win', 0.0)) * 100:.1f}% < BE={float(prob_eval.get('p_breakeven', 0.0)) * 100:.1f}%, "
+                f"n={int(prob_eval.get('sample_size', 0))})"
+            ),
+            risk_chk="FAILED",
+            val_chk="BLOCKED",
+            act_rr=actual_rr,
+            z_qual=zone_quality_lbl,
+            extra_fields={"supporting_confluence": supporting_confluence},
+        )
+
     # Portfolio Risk & Effective Risk Budget
     portfolio_risk = evaluate_portfolio_risk_and_daily_limits(
         mt5_api=mt5_api,
@@ -1151,6 +1229,11 @@ def validate_trade_candidate(
         allow_scale_in_companion=is_stage2_scale_in,
     )
 
+    lot_conf = (
+        dict(conf, MAX_LOT=min(0.01, float(conf.get("MAX_LOT", 0.05))))
+        if prob_eval.get("ev_lot_cap_active")
+        else conf
+    )
     lot_res = resolve_dynamic_lot_for_trade(
         mt5_api=mt5_api,
         zone=zone,
@@ -1163,7 +1246,7 @@ def validate_trade_candidate(
         account_snapshot=acc_snap,
         strong_validation=strong_val,
         symbol=symbol,
-        cfg=conf,
+        cfg=lot_conf,
     )
 
     if not lot_res.get("allowed"):
@@ -1245,6 +1328,29 @@ def validate_trade_candidate(
                 "supporting_confluence": supporting_confluence,
             },
         )
+
+    try:
+        from modules.probability_engine import evaluate_setup_probability
+        prob_eval = evaluate_setup_probability(
+            zone=zone,
+            entry_mode=chosen_sub_mode or chosen_entry_mode,
+            entry_price=sl_tp_res["entry"],
+            sl_price=sl_tp_res["sl"],
+            tp_price=sl_tp_res["tp1"],
+            spread=spread,
+            htf_aligned=dir_ok,
+            h1_neutral=("NETRAL" in h1_bias or "NEUTRAL" in h1_bias),
+            trigger_name=triggers.get("primary_trigger", "NONE"),
+            orderflow=of_eval,
+            session_label=amd_summary,
+            actual_rr=actual_rr,
+            risk_pct=float(lot_res.get("risk_percent") or 0.0),
+            cfg=conf,
+        )
+        market_bias["PROBABILITY"] = str(prob_eval.get("summary_text") or "-")
+        supporting_confluence["probability"] = prob_eval
+    except Exception:
+        pass
 
     # Seluruh validasi 7 lapis TERPENUHI -> ENTRY_READY (tanpa WAIT tambahan!)
     return _build_result(

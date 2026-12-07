@@ -700,6 +700,8 @@ def format_adaptive_execution_panel(
         f"M30          : {bias.get('M30', '-')}",
         f"M5           : {bias.get('M5', '-')}",
         f"SESSION/AMD  : {bias.get('SESSION_AMD', '-')}",
+        f"ORDERFLOW    : {bias.get('ORDERFLOW', '-')}",
+        f"PROB / EV    : {bias.get('PROBABILITY', '-')}",
         "",
         f"ZONE TYPE    : {z_tf} {z_type_raw}".strip(),
         f"ZONE STATUS  : {z_status}",
@@ -1152,8 +1154,24 @@ def handle_auto_cli_command(
             f"Adaptive Risk Budget   : {rb_ad['risk_budget_nominal']:,.2f} {cur} ({rb_ad['effective_risk_pct']:.2f}%) [{rb_ad['reason_code']}]",
             f"Early Pending Budget   : {rb_ep['risk_budget_nominal']:,.2f} {cur} ({rb_ep['effective_risk_pct']:.2f}%) [{rb_ep['reason_code']}]",
             f"Lot Tiers              : Standard={conf['LOT_STANDARD']} (70-79) | Medium={conf['LOT_MEDIUM']} (80-89) | Strong={conf['LOT_STRONG']} (90+ HTF Validated)",
-            "=" * 68,
         ]
+        try:
+            from modules.probability_engine import evaluate_setup_probability
+            p_r = evaluate_setup_probability(
+                risk_pct=float(rb_ad.get("effective_risk_pct") or conf.get("RISK_ADAPTIVE_PERCENT", 1.0)),
+                actual_rr=float(conf.get("TP1_RR", 1.5)),
+                journal_path=mon.journal.journal_path,
+                cfg=conf,
+            )
+            sm_r = p_r.get("streak_metrics") or {}
+            lines.append(
+                f"Probability & Streak   : Pwin={p_r['p_win']*100:.1f}% (n={p_r['sample_size']} [{p_r['confidence']}]) | "
+                f"3x Loss DD={sm_r.get('dd_3_losses_pct', 0.0):.2f}% ({sm_r.get('prob_3_losses', 0.0)*100:.1f}%) | "
+                f"5x Loss DD={sm_r.get('dd_5_losses_pct', 0.0):.2f}% ({sm_r.get('prob_5_losses', 0.0)*100:.1f}%)"
+            )
+        except Exception:
+            pass
+        lines.append("=" * 68)
         return {"ok": True, "subcommand": "risk", "output": "\n".join(lines), "portfolio": port}
 
     # 12. AUTO JOURNAL
@@ -1173,6 +1191,20 @@ def handle_auto_cli_command(
             f"Missed / Blocked     : Missed={stats['missed_entries']} | Blocked={stats['blocked_entries']} | Rejected={stats['rejected_orders']} ({stats['rejection_rate_pct']:.1f}%)",
             f"Avg Execution Latency: {stats['avg_latency_ms']:.2f} ms",
         ]
+        try:
+            from modules.probability_engine import compute_losing_streak_metrics, load_empirical_journal_stats
+            emp_j = load_empirical_journal_stats(mon.journal.journal_path)
+            g_j = emp_j.get("global") or {}
+            avg_rr_j = float(stats.get("average_rr") or conf.get("TP1_RR", 1.5))
+            be_wr_j = (100.0 / (1.0 + avg_rr_j)) if avg_rr_j > 0 else 50.0
+            emp_p = (g_j.get("wins", 0) / g_j.get("total", 0)) if g_j.get("total", 0) > 0 else (stats["win_rate_pct"] / 100.0 if stats["closed_trades"] > 0 else 0.44)
+            st_j = compute_losing_streak_metrics(emp_p, risk_pct_per_trade=float(conf.get("RISK_ADAPTIVE_PERCENT", 1.0)))
+            lines.append(
+                f"Break-Even / Streak  : BE WR@{avg_rr_j:.2f}R={be_wr_j:.1f}% | Calibrated n={int(g_j.get('total', 0))} | "
+                f"P(3x Loss)={st_j['prob_3_losses']*100:.1f}% | P(5x Loss)={st_j['prob_5_losses']*100:.1f}%"
+            )
+        except Exception:
+            pass
         if stats["by_entry_mode"]:
             lines.append("Per Entry Mode       : " + " | ".join(
                 f"{k}: {v['trades']}tr, WR {v['win_rate_pct']}%, Net {v['net_pnl']:+.2f}" for k, v in stats["by_entry_mode"].items()
@@ -1351,12 +1383,73 @@ def handle_auto_cli_command(
             return {"ok": False, "subcommand": "close", "output": f"[GAGAL] Gagal menutup posisi #{tkt}: {cls_res.get('reason', 'CLOSE_FAILED')}"}
         return {"ok": True, "subcommand": "close", "output": f"[BERHASIL] Posisi scanner #{tkt} ({pos_sym}) ditutup."}
 
+    if sub in ("orderflow", "of"):
+        from modules.orderflow_proxy import analyze_orderflow_proxy, format_orderflow_summary
+        from modules.adaptive_entry_engine import _prepare_closed_m5
+        df5_of = None
+        cached_snap = getattr(mon, "_cached_snapshot", None)
+        if isinstance(cached_snap, dict) and isinstance(cached_snap.get("frames"), dict):
+            df5_of = _prepare_closed_m5(cached_snap["frames"].get("M5"), server_time=cached_snap.get("server_time"))
+        if df5_of is None and acc.get("connected") and hasattr(mon.mt5, "copy_rates_from_pos"):
+            try:
+                import pandas as _pd_of
+                tf_m5 = getattr(mon.mt5, "TIMEFRAME_M5", 5)
+                with MT5_IPC_LOCK:
+                    rates_m5 = mon.mt5.copy_rates_from_pos(mon.symbol, tf_m5, 0, 100)
+                if rates_m5 is not None and len(rates_m5) > 0:
+                    df5_raw = _pd_of.DataFrame(rates_m5)
+                    df5_raw.rename(columns={"open": "Open", "high": "High", "low": "Low", "close": "Close", "tick_volume": "Volume"}, inplace=True)
+                    df5_of = df5_raw.iloc[:-1].copy() if len(df5_raw) > 2 else df5_raw
+            except Exception:
+                df5_of = None
+        last_ev = (getattr(mon, "_last_cycle_summary", None) or {}).get("best_evaluation") or {}
+        last_z = last_ev.get("zone") if isinstance(last_ev, dict) else None
+        of_res = analyze_orderflow_proxy(
+            zone=last_z,
+            df_m5_closed=df5_of,
+            mt5_api=mon.mt5 if acc.get("connected") else None,
+            symbol=mon.symbol,
+            allow_mt5_fetch=bool(acc.get("connected")),
+            cfg=conf,
+        )
+        return {"ok": True, "subcommand": "orderflow", "output": format_orderflow_summary(of_res, detailed=True), "orderflow": of_res}
+
+    if sub in ("prob", "probability", "ev"):
+        from modules.probability_engine import (
+            evaluate_setup_probability,
+            format_probability_summary,
+            load_empirical_journal_stats,
+        )
+        last_ev = (getattr(mon, "_last_cycle_summary", None) or {}).get("best_evaluation") or {}
+        last_z = last_ev.get("zone") if isinstance(last_ev, dict) else None
+        last_plan = last_ev.get("trade_plan") if isinstance(last_ev, dict) else {}
+        emp_st = load_empirical_journal_stats(mon.journal.journal_path)
+        prob_res = evaluate_setup_probability(
+            zone=last_z,
+            entry_mode=str(last_ev.get("entry_mode") or "ADAPTIVE_ENTRY"),
+            entry_price=float((last_plan or {}).get("entry") or 0.0),
+            sl_price=float((last_plan or {}).get("sl") or 0.0),
+            tp_price=float((last_plan or {}).get("tp") or (last_plan or {}).get("tp1") or 0.0),
+            spread=float(last_ev.get("spread") or 0.0),
+            actual_rr=float(last_ev.get("actual_rr") or conf.get("TP1_RR", 1.5)),
+            journal_path=mon.journal.journal_path,
+            empirical_stats=emp_st,
+            cfg=conf,
+        )
+        return {
+            "ok": True,
+            "subcommand": "prob",
+            "output": format_probability_summary(prob_res, detailed=True, empirical_stats=emp_st),
+            "probability": prob_res,
+            "empirical_stats": emp_st,
+        }
+
     help_auto = (
         "Perintah Auto Trading yang tersedia:\n"
         "  auto status    | auto on       | auto off       | auto real\n"
         "  auto demo      | auto dryrun   | auto semi      | auto approve / reject\n"
         "  auto positions | auto orders   | auto journal   | auto risk\n"
-        "  auto be [id]   | auto cancel [id] | auto close [id]\n"
+        "  auto orderflow | auto prob     | auto be [id]   | auto cancel [id] | auto close [id]\n"
         "  auto loose [on|off]\n"
         "  auto emergency [close]"
     )

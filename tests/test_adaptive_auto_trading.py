@@ -71,7 +71,7 @@ from modules.risk_manager import (
     validate_sl_tp_and_rr,
 )
 from modules.trade_validator import validate_trade_candidate
-from modules.zone_scanner import Zone, detect_fvgs, detect_order_blocks, score_zone
+from modules.zone_scanner import Zone, detect_fvgs, detect_order_blocks, plan_pending_order, score_zone
 
 
 # =============================================================================
@@ -2400,6 +2400,134 @@ class TestAdaptiveAutoTrading40Scenarios(unittest.TestCase):
         self.assertEqual(len(res_5["cancelled"]), 1)
         self.assertEqual(res_5["cancelled"][0]["reason_code"], REASON_ZONE_TOO_FAR)
         self.assertEqual(len(mt5_5.orders_get()), 0)
+
+    def test_pure_m5_early_pending_accepts_directional_confirmed_m30_and_rejects_weak_conflict(self):
+        """
+        Regresi: `trade_validator.py` memformat `m30_status` menjadi `"BULLISH (CONFIRMED)"` / `"BEARISH (CONFIRMED)"`.
+        1. Zona M5 murni FRESH Grade A (>= 75) dalam mode ketat (AUTO_LOOSE_MODE=False) harus lolos menjadi
+           `EARLY_PENDING` (BUY LIMIT / SELL LIMIT) dan `ENTRY_READY` saat `m30_status` bernilai `"BULLISH (CONFIRMED)"`.
+        2. `plan_pending_order()` tetap wajib menolak `"BULLISH (WEAK)"`, `"BEARISH (CONFLICT)"`,
+           dan `"BULLISH (UNCONFIRMED)"`.
+        """
+        from unittest.mock import patch
+
+        cfg_strict = dict(
+            self.cfg,
+            AUTO_LOOSE_MODE=False,
+            EARLY_PENDING_ENABLED=True,
+            EARLY_PENDING_MIN_SCORE=75.0,
+            TP1_MODE="FIXED_RR",
+            FORCE_FIXED_TP1=True,
+            MIN_RR=1.0,
+            TP1_RR=1.5,
+            SL_JARAK_MAKS=12.0,
+            RISK_EARLY_PENDING_PERCENT=2.5,
+            MAX_RISK_PER_TRADE_PERCENT=2.5,
+            MAX_TOTAL_EXPOSURE_PERCENT=5.0,
+        )
+
+        # Build M5 DataFrame di mana harga tetap di atas zona M5 Demand (3632.0 - 3636.0) sehingga belum tersentuh
+        idx = pd.date_range(end=pd.Timestamp("2026-11-24 13:55:00"), periods=60, freq="5min")
+        closes = [round(3640.0 + (i * 0.15), 2) for i in range(60)]
+        df_above = pd.DataFrame({
+            "Open": [round(c - 0.1, 2) for c in closes],
+            "High": [round(c + 0.4, 2) for c in closes],
+            "Low": [round(c - 0.4, 2) for c in closes],
+            "Close": closes,
+            "Volume": [120] * 60,
+        }, index=idx)
+        df_above.attrs["time_tz"] = "UTC"
+        df_above.attrs["is_closed"] = True
+        df_above = tambah_indikator(df_above)
+
+        z_m5_dem = Zone(
+            zone_id="ZONE_M5_DEMAND_REGR_01",
+            symbol="XAUUSDc",
+            timeframe="M5",
+            zone_type="DEMAND",
+            price_low=3632.0,
+            price_high=3636.0,
+            midpoint=3634.0,
+            score=80.0,
+            grade="A",
+            origin_bos={"tipe": "BOS", "arah": "bull", "level": 3638.0, "strength_atr": 0.6, "origin_valid": True},
+            fvg_confirmation={"status": "UNTOUCHED", "price_low": 3636.0, "price_high": 3638.0, "size_atr": 0.6},
+            displacement_strength=2.0,
+            freshness="FRESH",
+            touch_count=0,
+            liquidity_sweep_status="NONE",
+            invalidation_price=3632.0,
+            is_valid=True,
+            rejection_reason="",
+            ob_candle_time=pd.Timestamp("2026-11-24 08:00:00"),
+            bos_candle_time=pd.Timestamp("2026-11-24 09:00:00"),
+            bos_timeframe="M5",
+            sl_recommended=3631.0,
+            tp1_recommended=3648.0,
+            tp2_recommended=3655.0,
+        )
+
+        mt5, sm, _, _ = self._new_env(bid=3649.0, ask=3649.2)
+        snap, scan, dec = _make_snapshot_and_scan(
+            z_m5_dem, df_above, bid=3649.0, ask=3649.2,
+            h4_bias="BULLISH", h1_bias="BULLISH", m30_status="CONFIRMED",
+        )
+        scan["htf_context"]["M30"] = "BULLISH"
+
+        with patch("modules.adaptive_entry_engine._amd_early_pending_hold", return_value=None):
+            val = validate_trade_candidate(
+                z_m5_dem, mt5, sm, snapshot=snap, scan_result=scan, decision=dec,
+                trading_mode="FULL_AUTO", news_override=self.news_ok, cfg=cfg_strict,
+            )
+
+        self.assertEqual(val["market_bias"]["M30"], "BULLISH (CONFIRMED)")
+        self.assertEqual(val["entry_mode"], "EARLY_PENDING")
+        self.assertEqual(val["trade_plan"]["order_type"], "BUY LIMIT")
+        self.assertEqual(val["state"], STATE_ENTRY_READY)
+        self.assertTrue(val["can_execute"])
+
+        # Verifikasi plan_pending_order tetap menolak WEAK / CONFLICT / UNCONFIRMED
+        p_weak = plan_pending_order(
+            z_m5_dem, current_price=3649.1, frames={"M5": df_above},
+            htf_bias="BULLISH", h1_structure="BULLISH", m30_status="BULLISH (WEAK)",
+            bid=3649.0, ask=3649.2,
+        )
+        self.assertFalse(p_weak["valid"])
+        self.assertEqual(p_weak["status"], "WAIT")
+
+        p_conf = plan_pending_order(
+            z_m5_dem, current_price=3649.1, frames={"M5": df_above},
+            htf_bias="BULLISH", h1_structure="BULLISH", m30_status="BEARISH (CONFLICT)",
+            bid=3649.0, ask=3649.2,
+        )
+        self.assertFalse(p_conf["valid"])
+        self.assertEqual(p_conf["status"], "WAIT")
+
+        p_unc = plan_pending_order(
+            z_m5_dem, current_price=3649.1, frames={"M5": df_above},
+            htf_bias="BULLISH", h1_structure="BULLISH", m30_status="BULLISH (UNCONFIRMED)",
+            bid=3649.0, ask=3649.2,
+        )
+        self.assertFalse(p_unc["valid"])
+        self.assertEqual(p_unc["status"], "WAIT")
+
+        # Zona non-M5 juga harus menolak "BULLISH (WEAK)" dan "BEARISH (CONFLICT)" pada Filter Momentum M30
+        z_h1_dem = Zone(**{**z_m5_dem.to_dict(), "zone_id": "ZONE_H1_DEMAND_REGR_01", "timeframe": "H1"})
+        p_h1_weak = plan_pending_order(
+            z_h1_dem, current_price=3649.1, frames={"M5": df_above},
+            htf_bias="BULLISH", h1_structure="BULLISH", m30_status="BULLISH (WEAK)",
+            bid=3649.0, ask=3649.2,
+        )
+        self.assertFalse(p_h1_weak["valid"])
+        self.assertEqual(p_h1_weak["status"], "WEAK")
+
+        p_h1_conf = plan_pending_order(
+            z_h1_dem, current_price=3649.1, frames={"M5": df_above},
+            htf_bias="BULLISH", h1_structure="BULLISH", m30_status="BEARISH (CONFLICT)",
+            bid=3649.0, ask=3649.2,
+        )
+        self.assertFalse(p_h1_conf["valid"])
+        self.assertEqual(p_h1_conf["status"], "CONFLICT")
 
 
 if __name__ == "__main__":

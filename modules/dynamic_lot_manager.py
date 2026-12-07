@@ -426,11 +426,15 @@ def resolve_dynamic_lot_for_trade(
     dir_u = str(direction or "").upper()
     ord_type = getattr(mt5_api, "ORDER_TYPE_BUY", 0) if dir_u == "BUY" else getattr(mt5_api, "ORDER_TYPE_SELL", 1)
 
-    tiers = (
-        float(conf.get("LOT_STRONG", 0.05)),
-        float(conf.get("LOT_MEDIUM", 0.02)),
-        float(conf.get("LOT_STANDARD", 0.01)),
-    )
+    min_vol_tier = round(float(getattr(sym_info, "volume_min", 0.01) or 0.01), 2)
+    raw_tiers = [
+        round(float(conf.get("LOT_STRONG", 0.05)), 2),
+        round(float(conf.get("LOT_MEDIUM", 0.02)), 2),
+        round(float(conf.get("LOT_STANDARD", 0.01)), 2),
+        round(float(conf.get("EARLY_PENDING_MAX_LOT", 0.01)), 2),
+        min_vol_tier,
+    ]
+    tiers = tuple(sorted({t for t in raw_tiers if t > 0.0}, reverse=True))
 
     any_vol_invalid = False
     vol_err_msg = ""

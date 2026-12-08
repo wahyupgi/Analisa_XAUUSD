@@ -259,6 +259,7 @@ class UserLiveEnvFullAutoTests(unittest.TestCase):
         # Paksa baca konfigurasi persis seperti mode live user (AUTO_LOOSE_MODE=true)
         base_cfg = _build_auto_trading_config()
         base_cfg["SNR_ZONE_MIN_STABLE_SECONDS"] = 0.0
+        base_cfg["AMD_EARLY_PENDING_GUARD_ENABLED"] = True
         old_env = amd.os.environ.get("AUTO_LOOSE_MODE") if hasattr(amd, "os") else None
         import os as _os
         old_env = _os.environ.get("AUTO_LOOSE_MODE")

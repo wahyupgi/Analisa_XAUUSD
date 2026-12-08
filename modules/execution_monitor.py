@@ -447,7 +447,8 @@ class AutoExecutionMonitor:
             ready_market_eval: Optional[Dict[str, Any]] = None
             ready_pending_candidates: List[tuple] = []
 
-            for cand_z in candidates[:12]:
+            max_cands = max(12, int(self.cfg.get("MAX_CANDIDATE_ZONES_PER_CYCLE", 24) or 24))
+            for cand_z in candidates[:max_cands]:
                 val_res = validate_trade_candidate(
                     zone_in=cand_z,
                     mt5_api=self.mt5,
@@ -1187,19 +1188,21 @@ def handle_auto_cli_command(
         port = evaluate_portfolio_risk_and_daily_limits(mt5_api=mon.mt5, state_mgr=sm, symbol=mon.symbol, cfg=conf)
         rb_ad = compute_effective_risk_budget("ADAPTIVE_ENTRY", port, cfg=conf)
         rb_ep = compute_effective_risk_budget("EARLY_PENDING", port, cfg=conf, is_pending_order=True)
+        max_pos_lbl = "UNLIMITED" if int(conf.get("MAX_ACTIVE_POSITIONS", 0)) <= 0 else str(conf["MAX_ACTIVE_POSITIONS"])
         max_pend_lbl = "UNLIMITED" if int(conf.get("MAX_ACTIVE_PENDING_ORDERS", 0)) <= 0 else str(conf["MAX_ACTIVE_PENDING_ORDERS"])
+        max_trades_lbl = "UNLIMITED" if int(conf.get("MAX_TRADES_PER_DAY", 0)) <= 0 else str(conf["MAX_TRADES_PER_DAY"])
         lines = [
             "=" * 68,
             f"AUDIT MANAJEMEN RISIKO & KUOTA HARIAN ({cur})",
             "=" * 68,
             f"Balance / Equity       : {port['balance']:,.2f} {cur} / {port['equity']:,.2f} {cur}",
-            f"Scanner Positions/Ords : Pos={port['scanner_positions_count']}/{conf['MAX_ACTIVE_POSITIONS']} | Pending={port['scanner_orders_count']}/{max_pend_lbl}",
+            f"Scanner Positions/Ords : Pos={port['scanner_positions_count']}/{max_pos_lbl} | Pending={port['scanner_orders_count']}/{max_pend_lbl}",
             f"Manual Positions/Ords  : Pos={port['manual_positions_count']} | Pending={port['manual_orders_count']} (Dihitung ke exposure, tidak dimodifikasi)",
             f"Total Open Exposure    : {port['total_open_risk_nominal']:,.2f} {cur} ({port['open_exposure_pct']:.2f}% / maks {conf['MAX_TOTAL_EXPOSURE_PERCENT']:.2f}%)",
             f"Realized P/L Today     : {port['realized_pnl_today']:+,.2f} {cur}",
             f"Floating P/L Net       : {port['floating_pnl_net']:+,.2f} {cur}",
             f"Effective Daily Loss   : {port['daily_loss_nominal']:,.2f} {cur} ({port['daily_loss_pct']:.2f}% / maks {conf['MAX_DAILY_LOSS_PERCENT']:.2f}%)",
-            f"Trades Count Today     : {port['trades_today']} / {conf['MAX_TRADES_PER_DAY']}",
+            f"Trades Count Today     : {port['trades_today']} / {max_trades_lbl}",
             f"Adaptive Risk Budget   : {rb_ad['risk_budget_nominal']:,.2f} {cur} ({rb_ad['effective_risk_pct']:.2f}%) [{rb_ad['reason_code']}]",
             f"Early Pending Budget   : {rb_ep['risk_budget_nominal']:,.2f} {cur} ({rb_ep['effective_risk_pct']:.2f}%) [{rb_ep['reason_code']}]",
             f"Lot Tiers              : Standard={conf['LOT_STANDARD']} (70-79) | Medium={conf['LOT_MEDIUM']} (80-89) | Strong={conf['LOT_STRONG']} (90+ HTF Validated)",

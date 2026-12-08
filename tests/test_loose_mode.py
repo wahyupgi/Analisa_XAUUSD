@@ -13,8 +13,19 @@ class LooseModeTests(unittest.TestCase):
         return mock.patch.dict(os.environ, {"AUTO_LOOSE_MODE": "true", "LOOSE_MAX_ACTIVE": "5"})
 
     def test_default_off_keeps_strict_rules(self):
-        with mock.patch.dict(os.environ, {"AUTO_LOOSE_MODE": "false"}):
-            cfg = get_auto_trading_config()
+        import tempfile
+        import modules.config as cfg_mod
+        with tempfile.TemporaryDirectory() as empty_dir:
+            env_patch = {
+                "AUTO_LOOSE_MODE": "false",
+                "MAX_ACTIVE_POSITIONS": "",
+                "MAX_ACTIVE_PENDING_ORDERS": "",
+                "MAX_TRADES_PER_DAY": "",
+            }
+            with mock.patch.dict(os.environ, env_patch), \
+                 mock.patch.object(cfg_mod, "_DIR_SCRIPT", empty_dir), \
+                 mock.patch.object(cfg_mod, "_ENV_PATH", os.path.join(empty_dir, ".env")):
+                cfg = get_auto_trading_config()
         self.assertFalse(cfg["AUTO_LOOSE_MODE"])
         self.assertEqual(cfg["MAX_ACTIVE_POSITIONS"], 1)
         self.assertEqual(cfg["MIN_ZONE_SCORE"], 70.0)

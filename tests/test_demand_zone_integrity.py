@@ -439,12 +439,16 @@ class TestDemandZoneIntegrity(unittest.TestCase):
         from types import SimpleNamespace
         from modules.config import SCANNER_MAGIC_NUMBER
 
+        import modules.config as cfg_mod
         old_loose = os.environ.get("AUTO_LOOSE_MODE")
         old_max_p = os.environ.get("MAX_ACTIVE_PENDING_ORDERS")
         try:
             os.environ["AUTO_LOOSE_MODE"] = "false"
             os.environ.pop("MAX_ACTIVE_PENDING_ORDERS", None)
-            cfg_strict = _apply_loose_overrides(_build_auto_trading_config())
+            with tempfile.TemporaryDirectory() as empty_dir, \
+                 mock.patch.object(cfg_mod, "_DIR_SCRIPT", empty_dir), \
+                 mock.patch.object(cfg_mod, "_ENV_PATH", os.path.join(empty_dir, ".env")):
+                cfg_strict = _apply_loose_overrides(_build_auto_trading_config())
         finally:
             if old_loose is None:
                 os.environ.pop("AUTO_LOOSE_MODE", None)

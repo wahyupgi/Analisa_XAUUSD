@@ -715,6 +715,137 @@ class TestDemandZoneIntegrity(unittest.TestCase):
         self.assertEqual(val_res["reason_code"], REASON_PRICE_LEFT_ENTRY_RANGE)
         self.assertFalse(val_res["can_execute"])
 
+    def test_14_overnight_pending_fill_excluded_from_trades_today_and_heals_stale_count(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from modules.config import SCANNER_MAGIC_NUMBER
+        from modules.execution_state import trading_day_start_epoch
+        from modules.utils import WIB_TZ
+
+        day_start = trading_day_start_epoch(reset_tz="WIB")
+        yesterday_ts = int(day_start - 7200)   # 2h before 00:00 WIB
+        today_fill_ts = int(day_start + 3600)  # 1h after 00:00 WIB
+        today_order_ts = int(day_start + 5400)
+
+        mt5_m = MockMT5(balance=14_712_767.46, equity=14_712_767.46, bid=3780.0, ask=3780.2)
+        mt5_m.history_orders_get = lambda date_from=None, date_to=None: (
+            SimpleNamespace(ticket=4613586379, time_setup=yesterday_ts),
+            SimpleNamespace(ticket=4619999999, time_setup=today_order_ts),
+        )
+        mt5_m.deals = [
+            # Overnight pending order from yesterday (history_orders_get) filled today + closed at loss today
+            SimpleNamespace(
+                ticket=4226000001, order=4613586379, position_id=4613586379,
+                type=mt5_m.DEAL_TYPE_BUY, entry=mt5_m.DEAL_ENTRY_IN,
+                magic=SCANNER_MAGIC_NUMBER, comment="SMC_EP_03ffd6c0eb72",
+                time=today_fill_ts, profit=0.0, commission=0.0, swap=0.0, fee=0.0,
+            ),
+            SimpleNamespace(
+                ticket=4226000002, order=4613586380, position_id=4613586379,
+                type=mt5_m.DEAL_TYPE_SELL, entry=mt5_m.DEAL_ENTRY_OUT,
+                magic=SCANNER_MAGIC_NUMBER, comment="sl",
+                time=today_fill_ts + 600, profit=-150000.0, commission=0.0, swap=0.0, fee=0.0,
+            ),
+            # Overnight pending order from yesterday identified via state_mgr ORDER_PLACED history
+            SimpleNamespace(
+                ticket=4226000003, order=4614011411, position_id=4614011411,
+                type=mt5_m.DEAL_TYPE_BUY, entry=mt5_m.DEAL_ENTRY_IN,
+                magic=SCANNER_MAGIC_NUMBER, comment="SMC_EP_32dc02b68e28",
+                time=today_fill_ts + 1200, profit=0.0, commission=0.0, swap=0.0, fee=0.0,
+            ),
+            # Order placed AND filled today -> MUST count toward trades_today
+            SimpleNamespace(
+                ticket=4226000004, order=4619999999, position_id=4619999999,
+                type=mt5_m.DEAL_TYPE_BUY, entry=mt5_m.DEAL_ENTRY_IN,
+                magic=SCANNER_MAGIC_NUMBER, comment="SMC_AD_newtoday",
+                time=today_order_ts + 60, profit=0.0, commission=0.0, swap=0.0, fee=0.0,
+            ),
+        ]
+
+        yest_wib_str = datetime.fromtimestamp(yesterday_ts, tz=timezone.utc).astimezone(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S WIB")
+        conf_strict = dict(get_auto_trading_config(), AUTO_LOOSE_MODE=False, MAX_TRADES_PER_DAY=3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st_path = os.path.join(tmp, "state.json")
+            sm = ExecutionStateManager(state_file=st_path, auto_load=False)
+            sm.state["daily"]["trades_count"] = 4
+            sm.state["daily"]["counted_tickets"] = []
+            sm.state["setups"]["SETUP_YEST_2"] = {
+                "setup_id": "SETUP_YEST_2",
+                "order_ticket": 4614011411,
+                "created_epoch": float(yesterday_ts),
+                "history": [{"from": "EXECUTING", "to": "ORDER_PLACED", "at": yest_wib_str, "reason": "OK"}],
+            }
+
+            port = evaluate_portfolio_risk_and_daily_limits(mt5_m, state_mgr=sm, symbol="XAUUSDc", cfg=conf_strict)
+            # Only the order placed today counts (1), not the 2 overnight fills; stale 4 auto-heals to 1
+            self.assertEqual(port["trades_today"], 1)
+            self.assertFalse(port["max_trades_reached"])
+            # Realized loss from overnight position closing today MUST still count toward daily_loss
+            self.assertAlmostEqual(port["realized_pnl_today"], -150000.0, places=2)
+            self.assertGreater(port["daily_loss_pct"], 0.0)
+
+            # Without authoritative history (deals empty), persisted trades_count is preserved conservatively
+            mt5_empty = MockMT5(balance=14_712_767.46, equity=14_712_767.46, bid=3780.0, ask=3780.2)
+            sm2 = ExecutionStateManager(state_file=os.path.join(tmp, "state2.json"), auto_load=False)
+            sm2.state["daily"]["trades_count"] = 4
+            sm2.state["daily"]["counted_tickets"] = ["4619001", "4619002", "4619003", "4619004"]
+            port2 = evaluate_portfolio_risk_and_daily_limits(mt5_empty, state_mgr=sm2, symbol="XAUUSDc", cfg=conf_strict)
+            self.assertEqual(port2["trades_today"], 4)
+            self.assertTrue(port2["max_trades_reached"])
+
+    def test_15_auto_exec_dashboard_surfaces_portfolio_blocker_over_radar(self):
+        from modules.execution_monitor import _extract_portfolio_blocker
+        from modules.execution_state import REASON_MAX_TRADES_PER_DAY
+
+        conf_strict = dict(get_auto_trading_config(), AUTO_LOOSE_MODE=False, MAX_TRADES_PER_DAY=3)
+        pb = _extract_portfolio_blocker(
+            {"trades_today": 3, "max_trades_reached": True, "daily_loss_limit_reached": False},
+            cfg=conf_strict,
+        )
+        self.assertIsNotNone(pb)
+        self.assertEqual(pb["code"], REASON_MAX_TRADES_PER_DAY)
+
+        cyc = {
+            "symbol": "XAUUSDc",
+            "snapshot": {"live": True, "bid": 3781.9, "ask": 3782.1, "current_price": 3782.0, "spread": 0.2, "frames": {}},
+            "scan": {"symbol": "XAUUSDc", "bias": "BULLISH", "current_price": 3782.0, "htf_context": {"H4": "BULLISH", "H1": "BULLISH", "M30": "NETRAL"}, "zones": []},
+            "decision": {"status": "WAIT", "arah": "BUY", "best_trade_plan": None},
+            "auto_execution": {
+                "auto_trading": True,
+                "trading_mode": "FULL_AUTO",
+                "portfolio_blocker": pb,
+                "best_evaluation": {
+                    "entry_mode": "ADAPTIVE_ENTRY",
+                    "zone_quality": "STANDARD",
+                    "final_lot": 0.0,
+                    "target_lot": 0.0,
+                    "decision": "RADAR",
+                    "execution_status": "RADAR",
+                    "reason_code": "WAIT_ZONE_TOUCH",
+                    "zone": {
+                        "zone_id": "SNR_M30_SUP_TEST",
+                        "source": "SNR",
+                        "timeframe": "M30",
+                        "zone_type": "SUPPORT",
+                        "price_low": 3766.23,
+                        "price_high": 3772.55,
+                        "grade": "B",
+                        "score": 74.4,
+                    },
+                },
+            },
+        }
+        dash_txt, _ = format_smart_monitor_dashboard_with_meta(cyc)
+        self.assertIn("BLOCKED=MAX_TRADES_PER_DAY (Trades 3/3)", dash_txt)
+
+    def test_16_trend_following_signal_status_entry_missed_defined(self):
+        import modules.trend_following as tf_mod
+        from modules.config import SIGNAL_STATUS_ENTRY_MISSED
+
+        self.assertTrue(hasattr(tf_mod, "SIGNAL_STATUS_ENTRY_MISSED"))
+        self.assertEqual(tf_mod.SIGNAL_STATUS_ENTRY_MISSED, SIGNAL_STATUS_ENTRY_MISSED)
+
 
 if __name__ == "__main__":
     unittest.main()

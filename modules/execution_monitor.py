@@ -21,9 +21,12 @@ from modules.execution_engine import MT5ExecutionEngine, is_scanner_owned_item
 from modules.execution_journal import ExecutionJournal, get_execution_journal
 from modules.execution_state import (
     ExecutionStateManager,
+    REASON_DAILY_LOSS_LIMIT,
     REASON_MARKET_CLOSED,
+    REASON_MAX_TRADES_PER_DAY,
     REASON_MT5_DISCONNECTED,
     REASON_PRICE_LEFT_ENTRY_RANGE,
+    REASON_UNPROTECTED_POSITION_NO_SL,
     STATE_BLOCKED,
     STATE_COMPLETED,
     STATE_ENTRY_READY,
@@ -594,6 +597,23 @@ class AutoExecutionMonitor:
                     else:
                         best_eval["execution_status"] = "AUTO_TRADING_DISABLED"
 
+            port_snap: Optional[Dict[str, Any]] = (
+                best_eval.get("portfolio_risk")
+                if isinstance(best_eval, dict) and isinstance(best_eval.get("portfolio_risk"), dict) and best_eval.get("portfolio_risk")
+                else None
+            )
+            if port_snap is None:
+                try:
+                    port_snap = evaluate_portfolio_risk_and_daily_limits(
+                        mt5_api=self.mt5,
+                        state_mgr=self.state_mgr,
+                        symbol=self.symbol,
+                        cfg=self.cfg,
+                    )
+                except Exception:
+                    port_snap = None
+            portfolio_blocker = _extract_portfolio_blocker(port_snap, self.cfg)
+
             cycle_summary = {
                 "timestamp": format_wib_timestamp(default_now=True),
                 "connected": True,
@@ -601,6 +621,8 @@ class AutoExecutionMonitor:
                 "trading_mode": trading_mode,
                 "auto_trading": auto_enabled,
                 "account": acc_snap,
+                "portfolio_risk": port_snap,
+                "portfolio_blocker": portfolio_blocker,
                 "best_evaluation": best_eval,
                 "execution_outcome": execution_outcome,
                 "extra_pending_outcomes": extra_pending_outcomes,
@@ -624,6 +646,29 @@ class AutoExecutionMonitor:
             })
             self._last_cycle_summary = cycle_summary
             return cycle_summary
+
+
+def _extract_portfolio_blocker(
+    portfolio_risk: Optional[Dict[str, Any]],
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, str]]:
+    """Ekstrak blocker portofolio/harian tertinggi agar tampil jelas di AUTO EXEC meski kandidat masih RADAR."""
+    if not isinstance(portfolio_risk, dict) or not portfolio_risk:
+        return None
+    conf = cfg if isinstance(cfg, dict) else {}
+    if (portfolio_risk.get("scanner_without_sl_tickets") or []) or int(portfolio_risk.get("unbounded_manual_count") or 0) > 0:
+        return {"code": REASON_UNPROTECTED_POSITION_NO_SL, "text": "Posisi aktif tanpa SL"}
+    if portfolio_risk.get("daily_loss_limit_reached"):
+        return {
+            "code": REASON_DAILY_LOSS_LIMIT,
+            "text": f"Loss {float(portfolio_risk.get('daily_loss_pct') or 0.0):.2f}%/{float(conf.get('MAX_DAILY_LOSS_PERCENT', 2.0)):.1f}%",
+        }
+    if portfolio_risk.get("max_trades_reached"):
+        return {
+            "code": REASON_MAX_TRADES_PER_DAY,
+            "text": f"Trades {int(portfolio_risk.get('trades_today') or 0)}/{int(conf.get('MAX_TRADES_PER_DAY', 3))}",
+        }
+    return None
 
 
 # =============================================================================
@@ -662,6 +707,10 @@ def format_adaptive_execution_panel(
         f"AUTO TRADING : {auto_lbl}",
         f"MT5 STATUS   : {mt5_stat}",
     ]
+    pb = cyc.get("portfolio_blocker") if isinstance(cyc.get("portfolio_blocker"), dict) else None
+    if pb and pb.get("code"):
+        pb_txt = f" ({pb.get('text')})" if pb.get("text") else ""
+        lines.append(f"PORTFOLIO    : BLOCKED [{pb['code']}]{pb_txt}")
     _imp_panel = cyc.get("impulse_orderflow") if isinstance(cyc.get("impulse_orderflow"), dict) else None
     if isinstance(_imp_panel, dict) and _imp_panel.get("detected") and _imp_panel.get("summary_text"):
         lines.append(f"IMPULSE FLOW : {_imp_panel['summary_text']}")

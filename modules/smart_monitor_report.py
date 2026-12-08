@@ -3203,6 +3203,10 @@ def format_smart_monitor_dashboard_with_meta(cycle_result, recent_events=None):
                 ae_line += f" [{ae_ev.get('reason_code')}]"
         else:
             ae_line = f"{ae_mode} | Decision={auto_exec_d.get('decision', 'WAIT')} [{auto_exec_d.get('reason_code', 'NO_SETUP')}]"
+        ae_pblk = auto_exec_d.get("portfolio_blocker") if isinstance(auto_exec_d.get("portfolio_blocker"), dict) else None
+        if ae_pblk and ae_pblk.get("code") and str(ae_pblk["code"]) not in ae_line:
+            pb_txt = f" ({ae_pblk['text']})" if ae_pblk.get("text") else ""
+            ae_line += f" | BLOCKED={ae_pblk['code']}{pb_txt}"
         body_lines.extend(wrap_dashboard_field(" AUTO EXEC   : ", ae_line, term_w, max_lines=None))
 
     ev_list = []
@@ -3526,6 +3530,10 @@ def format_smart_monitor_report(cycle_result):
                 ae_ln_r += f" [{ae_ev_r.get('reason_code')}]"
         else:
             ae_ln_r = f"{ae_m_r} | {auto_exec_r.get('decision', 'WAIT')} [{auto_exec_r.get('reason_code', 'NO_SETUP')}]"
+        ae_pblk_r = auto_exec_r.get("portfolio_blocker") if isinstance(auto_exec_r.get("portfolio_blocker"), dict) else None
+        if ae_pblk_r and ae_pblk_r.get("code") and str(ae_pblk_r["code"]) not in ae_ln_r:
+            pb_txt_r = f" ({ae_pblk_r['text']})" if ae_pblk_r.get("text") else ""
+            ae_ln_r += f" | BLOCKED={ae_pblk_r['code']}{pb_txt_r}"
         lines.extend(wrap_dashboard_field("AUTO EXEC    : ", ae_ln_r, term_w_rep, max_lines=None))
     lines.append(div_rep)
     return "\n".join(lines)

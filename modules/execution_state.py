@@ -903,11 +903,13 @@ class ExecutionStateManager:
         mt5_trades_opened_today: Optional[int] = None,
         current_balance: float = 0.0,
         current_equity: float = 0.0,
+        mt5_history_authoritative: bool = False,
     ) -> Dict[str, Any]:
         """
         Sinkronisasi konservatif antara persisted counter lokal dan histori aktual broker MT5:
         - Mengambil kerugian harian terburuk (agar restart atau deal MT5 luar memori tidak pernah mengecilkan kerugian).
-        - Mengambil jumlah transaksi tertinggi antara catatan lokal dan histori MT5 hari ini.
+        - Mengambil jumlah transaksi tertinggi antara catatan lokal dan histori MT5 hari ini
+          (atau merekonsiliasi ulang terhadap histori MT5 otoritatif & tiket lokal).
         """
         with self._lock:
             self._ensure_daily_rollover_locked(current_balance=current_balance, current_equity=current_equity)
@@ -937,7 +939,14 @@ class ExecutionStateManager:
                 daily["floating_pnl"] = round(float(mt5_floating_pnl), 4)
 
             if mt5_trades_opened_today is not None:
-                daily["trades_count"] = max(int(daily.get("trades_count") or 0), int(mt5_trades_opened_today))
+                if mt5_history_authoritative:
+                    local_counted = len(daily.get("counted_tickets") or [])
+                    reconciled = max(local_counted, int(mt5_trades_opened_today))
+                    if int(daily.get("trades_count") or 0) != reconciled:
+                        daily["trades_count"] = reconciled
+                        self.save()
+                else:
+                    daily["trades_count"] = max(int(daily.get("trades_count") or 0), int(mt5_trades_opened_today))
 
             return dict(daily)
 

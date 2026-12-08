@@ -38,7 +38,7 @@ from modules.execution_state import (
     REASON_UNPROTECTED_POSITION_NO_SL,
     trading_day_start_epoch,
 )
-from modules.utils import get_symbol_unit_spec, mt5_points_to_price_distance
+from modules.utils import WIB_TZ, get_symbol_unit_spec, mt5_points_to_price_distance
 
 
 def resolve_account_mode_label(trade_mode: Any, mt5_api: Any = None) -> str:
@@ -370,12 +370,96 @@ def evaluate_portfolio_risk_and_daily_limits(
     mt5_realized_today = 0.0
     mt5_deal_ids: List[Any] = []
     mt5_scanner_entries_today = 0
+    mt5_history_checked = False
+    mt5_deals_seen_today = 0
+
+    srv_offset_hours = 0.0
+    try:
+        from modules.mt5_conn import get_mt5_server_utc_offset_hours
+
+        tick_ref = None
+        if mt5_api is not None and hasattr(mt5_api, "symbol_info_tick"):
+            try:
+                tick_ref = mt5_api.symbol_info_tick(symbol)
+            except Exception:
+                tick_ref = None
+        off_val = float(get_mt5_server_utc_offset_hours(tick=tick_ref, allow_live_query=False) or 0.0)
+        if math.isfinite(off_val):
+            srv_offset_hours = off_val
+    except Exception:
+        srv_offset_hours = 0.0
+
+    def _to_utc_epoch(raw_ts: Any) -> float:
+        try:
+            ts_f = float(raw_ts or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if ts_f <= 0.0 or not math.isfinite(ts_f):
+            return 0.0
+        return ts_f - (srv_offset_hours * 3600.0) if srv_offset_hours else ts_f
+
+    def _parse_wib_epoch(ts_str: Any) -> float:
+        s = str(ts_str or "").strip()
+        if s.endswith(" WIB"):
+            s = s[:-4].strip()
+        if not s:
+            return 0.0
+        try:
+            dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=WIB_TZ)
+            return float(dt.timestamp())
+        except Exception:
+            return 0.0
+
+    state_order_epochs: Dict[int, float] = {}
+    if state_mgr is not None:
+        try:
+            for srec in (state_mgr.state.get("setups") or {}).values():
+                if not isinstance(srec, dict):
+                    continue
+                placed_ep = 0.0
+                for h_item in (srec.get("history") or []):
+                    if isinstance(h_item, dict) and str(h_item.get("to") or "").upper() == "ORDER_PLACED":
+                        placed_ep = _parse_wib_epoch(h_item.get("at"))
+                        if placed_ep > 0.0:
+                            break
+                if placed_ep <= 0.0:
+                    try:
+                        ce = float(srec.get("created_epoch") or 0.0)
+                        if ce > 0.0 and math.isfinite(ce):
+                            placed_ep = ce
+                    except (TypeError, ValueError):
+                        placed_ep = 0.0
+                if placed_ep <= 0.0:
+                    continue
+                for tk_key in ("order_ticket", "position_ticket"):
+                    try:
+                        tk_val = int(srec.get(tk_key) or 0)
+                    except (TypeError, ValueError):
+                        tk_val = 0
+                    if tk_val > 0 and tk_val not in state_order_epochs:
+                        state_order_epochs[tk_val] = placed_ep
+        except Exception:
+            pass
 
     if mt5_api is not None and hasattr(mt5_api, "history_deals_get"):
         try:
             dt_from = datetime.fromtimestamp(day_start_epoch - 86400, tz=timezone.utc)
             dt_to = (now_utc or datetime.now(timezone.utc)) + timedelta(days=1)
+
+            order_setup_epochs: Dict[int, float] = {}
+            if hasattr(mt5_api, "history_orders_get"):
+                try:
+                    hist_orders = mt5_api.history_orders_get(dt_from - timedelta(days=2), dt_to) or ()
+                    for ho in hist_orders:
+                        o_tkt = int(getattr(ho, "ticket", 0) or 0)
+                        o_setup_ep = _to_utc_epoch(getattr(ho, "time_setup", 0) or 0)
+                        if o_tkt > 0 and o_setup_ep > 0.0:
+                            order_setup_epochs[o_tkt] = o_setup_ep
+                except Exception:
+                    pass
+
             deals = mt5_api.history_deals_get(dt_from, dt_to) or ()
+            mt5_history_checked = True
             deal_buy = getattr(mt5_api, "DEAL_TYPE_BUY", 0)
             deal_sell = getattr(mt5_api, "DEAL_TYPE_SELL", 1)
             entry_in = getattr(mt5_api, "DEAL_ENTRY_IN", 0)
@@ -386,17 +470,30 @@ def evaluate_portfolio_risk_and_daily_limits(
             }
             seen_in_pos = set()
             for d in deals:
-                d_time = float(getattr(d, "time", 0) or 0)
+                d_time = _to_utc_epoch(getattr(d, "time", 0) or 0)
                 if d_time < day_start_epoch:
                     continue
                 d_type = int(getattr(d, "type", -1))
                 if d_type not in (deal_buy, deal_sell):
                     continue
+                mt5_deals_seen_today += 1
                 d_entry = int(getattr(d, "entry", -1))
                 d_magic = int(getattr(d, "magic", 0) or 0)
                 d_cmt = str(getattr(d, "comment", "") or "")
                 if d_entry == entry_in and (d_magic == magic or d_cmt.startswith("SMC_")):
+                    d_order = int(getattr(d, "order", 0) or 0)
                     pid = int(getattr(d, "position_id", getattr(d, "ticket", 0)) or 0)
+                    order_setup_ts = (
+                        order_setup_epochs.get(d_order)
+                        or order_setup_epochs.get(pid)
+                        or state_order_epochs.get(d_order)
+                        or state_order_epochs.get(pid)
+                        or 0.0
+                    )
+                    # Pending order yang dipasang sebelum hari ini dan baru terjemput hari ini
+                    # tidak memakan kuota MAX_TRADES_PER_DAY hari ini (realized P/L tetap dihitung).
+                    if order_setup_ts > 0.0 and order_setup_ts < day_start_epoch:
+                        continue
                     if pid not in seen_in_pos:
                         seen_in_pos.add(pid)
                         mt5_scanner_entries_today += 1
@@ -420,6 +517,7 @@ def evaluate_portfolio_risk_and_daily_limits(
             mt5_trades_opened_today=mt5_scanner_entries_today,
             current_balance=balance,
             current_equity=equity,
+            mt5_history_authoritative=(mt5_history_checked and mt5_deals_seen_today > 0),
         )
         eff_realized_pnl = float(daily_state.get("realized_pnl") or 0.0)
         trades_today = int(daily_state.get("trades_count") or 0)

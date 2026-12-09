@@ -552,6 +552,9 @@ class TestAdaptiveAutoTrading40Scenarios(unittest.TestCase):
             "GRADE_A_WAIT_CONFIRMATION_ENABLED": False,
             "AUTO_CANCEL_GRADE_A_PENDING_LIMIT": False,
             "SCALE_IN_80PLUS_ENABLED": False,
+            "MAX_TRADES_PER_DAY": 3,
+            "MAX_ACTIVE_POSITIONS": 1,
+            "MAX_ACTIVE_PENDING_ORDERS": 3,
         })
         self.news_ok = {"blackout": False, "status": "READY", "age_seconds": 10.0}
         self.df_m5_rej = _build_m5_df_with_bearish_rejection()
@@ -2528,6 +2531,104 @@ class TestAdaptiveAutoTrading40Scenarios(unittest.TestCase):
         )
         self.assertFalse(p_h1_conf["valid"])
         self.assertEqual(p_h1_conf["status"], "CONFLICT")
+
+    def test_multi_zone_valid_entry_unlimited_daily_and_deep_candidate_scan(self):
+        """Verifikasi kuota harian unlimited (0), scan kandidat >12 zona, tampilan UNLIMITED di auto risk,
+        dan CONFLICT_MIDZONE_LIMIT tetap aktif saat AMD/OrderFlow early guard dimatikan."""
+        from modules.adaptive_entry_engine import evaluate_entry_paths_for_zone
+        from modules.risk_manager import evaluate_portfolio_risk_and_daily_limits, compute_effective_risk_budget
+        from unittest.mock import patch
+
+        cfg_multi = dict(self.cfg)
+        cfg_multi.update({
+            "MAX_TRADES_PER_DAY": 0,
+            "MAX_ACTIVE_POSITIONS": 3,
+            "MAX_ACTIVE_PENDING_ORDERS": 0,
+            "MAX_CANDIDATE_ZONES_PER_CYCLE": 24,
+            "MAX_TOTAL_EXPOSURE_PERCENT": 10.0,
+            "MAX_DAILY_LOSS_PERCENT": 5.0,
+            "RISK_EARLY_PENDING_PERCENT": 2.5,
+            "RISK_ADAPTIVE_PERCENT": 2.5,
+            "MAX_RISK_PER_TRADE_PERCENT": 2.5,
+            "TP1_MODE": "FIXED_RR",
+            "FORCE_FIXED_TP1": True,
+            "TP1_RR": 1.0,
+            "MIN_RR": 1.0,
+            "PENDING_MAX_DISTANCE_USD": 40.0,
+            "SNR_ZONE_MIN_STABLE_SECONDS": 0.0,
+            "CONFLICT_MIDZONE_LIMIT_ENABLED": True,
+            "CONFLICT_MIDZONE_MIN_SCORE": 70.0,
+            "AMD_EARLY_PENDING_GUARD_ENABLED": False,
+            "ORDERFLOW_EARLY_PENDING_GUARD_ENABLED": False,
+        })
+
+        mt5_m, sm_m, jrn_m, _ = self._new_env(equity_idc=20_000_000.0, bid=3520.0, ask=3520.2)
+        # 1) MAX_TRADES_PER_DAY=0 tidak memblokir meski trades_today=4; daily loss limit tetap aktif
+        for i in range(4):
+            sm_m.record_trade_opened(f"SETUP_HIST_{i}", 1000 + i)
+        port_ok = evaluate_portfolio_risk_and_daily_limits(mt5_api=mt5_m, state_mgr=sm_m, symbol="XAUUSDc", cfg=cfg_multi)
+        self.assertEqual(port_ok["trades_today"], 4)
+        self.assertFalse(port_ok["max_trades_reached"])
+        rb_ok = compute_effective_risk_budget("EARLY_PENDING", port_ok, cfg=cfg_multi, is_pending_order=True)
+        self.assertTrue(rb_ok["allowed"])
+
+        sm_loss = ExecutionStateManager(state_file=os.path.join(self.tmpdir.name, "state_loss.json"), auto_load=False)
+        sm_loss.authorize_account(login=mt5_m.login, server=mt5_m.server, currency="IDC", account_mode="REAL", real_confirmed=True)
+        sm_loss.record_realized_deal("D_LOSS", -1_100_000.0)
+        port_loss = evaluate_portfolio_risk_and_daily_limits(mt5_api=mt5_m, state_mgr=sm_loss, symbol="XAUUSDc", cfg=cfg_multi)
+        self.assertTrue(port_loss["daily_loss_limit_reached"])
+        rb_loss = compute_effective_risk_budget("EARLY_PENDING", port_loss, cfg=cfg_multi, is_pending_order=True)
+        self.assertFalse(rb_loss["allowed"])
+        self.assertEqual(rb_loss["reason_code"], REASON_DAILY_LOSS_LIMIT)
+
+        # 2) 12 zona invalid/jauh di depan + 2 zona valid di indeks 12..13 saat 1 posisi aktif jauh (>4 USD) -> keduanya terpasang!
+        mt5_m.positions.append(SimpleNamespace(
+            ticket=9901, symbol="XAUUSDc", type=1, volume=0.01,
+            price_open=3510.0, sl=3514.0, tp=3506.0, profit=0.0, swap=0.0,
+            magic=SCANNER_MAGIC_NUMBER, comment="SMC_AD_EXISTING",
+        ))
+        sm_m.update_setup_state("SETUP_EXISTING_9901", STATE_POSITION_ACTIVE, zone_id="ZONE_OLD_01", position_ticket=9901)
+
+        filler_zones = []
+        for idx in range(12):
+            zf = _make_supply_zone(score=90.0 - idx * 0.1, timeframe="M15", lo=3580.0 + idx * 5.0, hi=3584.0 + idx * 5.0)
+            zf.zone_id = f"ZONE_FAR_{idx}"
+            filler_zones.append(zf.to_dict())
+
+        z_valid_1 = _make_supply_zone(score=82.0, timeframe="M30", lo=3530.0, hi=3534.0)
+        z_valid_1.zone_id = "ZONE_VALID_DEEP_12"
+        z_valid_2 = _make_supply_zone(score=84.0, timeframe="H1", lo=3545.0, hi=3549.0)
+        z_valid_2.zone_id = "ZONE_VALID_DEEP_13"
+
+        snap, scan, dec = _make_snapshot_and_scan(z_valid_1, self.df_m5_rej, bid=3520.0, ask=3520.2)
+        scan["active_zones"] = filler_zones + [z_valid_1.to_dict(), z_valid_2.to_dict()]
+        scan["radar_zones"] = []
+        dec["zone"] = filler_zones[0]
+        dec["primary_zone"] = filler_zones[0]
+
+        mon_m = AutoExecutionMonitor(mt5_api=mt5_m, state_mgr=sm_m, journal=jrn_m, symbol="XAUUSDc", cfg=cfg_multi, connect_fn=lambda: True)
+        cyc = mon_m.run_once(snapshot=snap, scan_result=scan, decision=dec, news_override=self.news_ok)
+        self.assertTrue((cyc.get("execution_outcome") or {}).get("executed"))
+        self.assertEqual(len(mt5_m.orders_get()), 2)
+
+        # 3) auto risk menampilkan UNLIMITED untuk kuota 0 (bukan "/ 0")
+        cli_risk = handle_auto_cli_command("auto risk", monitor=mon_m)
+        self.assertIn("Pos=1/3 | Pending=2/UNLIMITED", cli_risk["output"])
+        self.assertIn("Trades Count Today     : 4 / UNLIMITED", cli_risk["output"])
+        self.assertNotIn("/ 0", cli_risk["output"])
+
+        # 4) Dengan AMD/OrderFlow early guard OFF, CONFLICT_MIDZONE_LIMIT tetap READY meski ada opposing phase/burst
+        with patch("modules.session_amd_engine.analyze_session_amd", return_value={"available": True, "phase": "MANIPULATION", "bias": "BULLISH", "levels": []}), \
+             patch("modules.session_amd_engine.evaluate_zone_amd_alignment", return_value={"hold_early_pending": True, "reason_code": "AMD_COUNTER_PHASE", "reason": "counter", "relation": "COUNTER_PHASE"}), \
+             patch("modules.adaptive_entry_engine._evaluate_zone_orderflow", return_value={"available": True, "trigger_valid": False, "hold_early_pending": True, "hold_reason": "burst"}):
+            res_mz = evaluate_entry_paths_for_zone(
+                z_valid_1, frames={"M5": self.df_m5_rej}, current_price=3520.1, bid=3520.0, ask=3520.2, spread=0.2,
+                htf_bias="BULLISH", h1_bias="NETRAL", m30_status="BEARISH (CONFLICT)", has_htf_conflict=True,
+                cfg=cfg_multi,
+            )
+        self.assertEqual(res_mz["entry_mode"], "EARLY_PENDING")
+        self.assertEqual(res_mz["sub_mode"], "CONFLICT_MIDZONE_LIMIT")
+        self.assertTrue(res_mz["trigger_passed"])
 
 
 if __name__ == "__main__":

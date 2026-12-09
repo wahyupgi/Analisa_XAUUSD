@@ -153,6 +153,45 @@ class AutoExecutionMonitor:
     # -------------------------------------------------------------------------
     # STARTUP & RECONNECT RECONCILIATION (SECTION 20)
     # -------------------------------------------------------------------------
+    def _fetch_deals_for_reconciliation(self, tickets: Optional[List[int]] = None, days: int = 2) -> List[Any]:
+        """Ambil history_deals untuk rekonsiliasi close/PnL per position_id + jendela waktu (dipanggil dalam MT5_IPC_LOCK)."""
+        if not hasattr(self.mt5, "history_deals_get"):
+            return []
+        deals_map: Dict[Any, Any] = {}
+        unresolved = False
+
+        def _add_deals(seq: Any) -> int:
+            added = 0
+            for d in (seq or ()):
+                dtkt = getattr(d, "ticket", None) if not isinstance(d, dict) else d.get("ticket")
+                key = ("T", int(dtkt)) if dtkt not in (None, "", 0) else ("ID", id(d))
+                if key not in deals_map:
+                    deals_map[key] = d
+                    added += 1
+            return added
+
+        for tkt in (tickets or []):
+            t_int = int(tkt or 0)
+            if t_int <= 0:
+                continue
+            try:
+                got = list(self.mt5.history_deals_get(position=t_int) or ())
+                if not got:
+                    unresolved = True
+                _add_deals(got)
+            except TypeError:
+                unresolved = True
+            except Exception:
+                unresolved = True
+
+        if not tickets or unresolved:
+            try:
+                now_u = datetime.now(timezone.utc)
+                _add_deals(self.mt5.history_deals_get(now_u - timedelta(days=days), now_u + timedelta(days=1)))
+            except Exception:
+                pass
+        return list(deals_map.values())
+
     def reconcile_now(self) -> Dict[str, Any]:
         """Rekonsiliasi penuh posisi, order, histori deal, daily counter, dan proteksi SL."""
         magic = int(self.cfg.get("SCANNER_MAGIC_NUMBER", 20260991))
@@ -163,16 +202,18 @@ class AutoExecutionMonitor:
             self._was_connected = False
             return {"ok": False, "reason_code": REASON_MT5_DISCONNECTED, "account": acc_snap}
 
+        active_tkts = sorted({
+            int(r.get(k) or 0)
+            for r in (self.state_mgr.state.get("setups") or {}).values()
+            if isinstance(r, dict) and str(r.get("state") or "").upper() in (STATE_POSITION_ACTIVE, STATE_ORDER_PLACED)
+            for k in ("position_ticket", "order_ticket")
+            if int(r.get(k) or 0) > 0
+        })
+
         with MT5_IPC_LOCK:
             positions = list(self.mt5.positions_get(symbol=self.symbol) or self.mt5.positions_get() or ())
             orders = list(self.mt5.orders_get(symbol=self.symbol) or self.mt5.orders_get() or ())
-            deals = []
-            if hasattr(self.mt5, "history_deals_get"):
-                try:
-                    now_u = datetime.now(timezone.utc)
-                    deals = list(self.mt5.history_deals_get(now_u - timedelta(days=2), now_u + timedelta(days=1)) or ())
-                except Exception:
-                    deals = []
+            deals = self._fetch_deals_for_reconciliation(tickets=active_tkts, days=2)
 
         recon = self.state_mgr.reconcile_with_mt5(
             positions=positions, orders=orders, history_deals=deals, magic_number=magic
@@ -272,12 +313,31 @@ class AutoExecutionMonitor:
             if not self._was_connected or not self._startup_reconciled:
                 self.reconcile_now()
             else:
-                # Rekonsiliasi ringan posisi/order setiap siklus agar fill/close baru segera tercatat
+                # Rekonsiliasi ringan posisi/order setiap siklus agar fill/close baru segera tercatat beserta PnL deal aktual
                 with MT5_IPC_LOCK:
                     pos_l = list(self.mt5.positions_get(symbol=self.symbol) or ())
                     ord_l = list(self.mt5.orders_get(symbol=self.symbol) or ())
+                live_pos_tkts = {int(getattr(p, "ticket", 0) or (p.get("ticket", 0) if isinstance(p, dict) else 0) or 0) for p in pos_l}
+                live_ord_tkts = {int(getattr(o, "ticket", 0) or (o.get("ticket", 0) if isinstance(o, dict) else 0) or 0) for o in ord_l}
+                missing_tkts: List[int] = []
+                for _srec in (self.state_mgr.state.get("setups") or {}).values():
+                    if not isinstance(_srec, dict):
+                        continue
+                    _sst = str(_srec.get("state") or "").upper()
+                    _pt = int(_srec.get("position_ticket") or 0)
+                    _ot = int(_srec.get("order_ticket") or 0)
+                    if _sst == STATE_POSITION_ACTIVE:
+                        _lk = _pt or _ot
+                        if _lk > 0 and _lk not in live_pos_tkts:
+                            missing_tkts.append(_lk)
+                    elif _sst == STATE_ORDER_PLACED and _ot > 0 and _ot not in live_ord_tkts and _ot not in live_pos_tkts:
+                        missing_tkts.append(_ot)
+                deals_l: List[Any] = []
+                if missing_tkts:
+                    with MT5_IPC_LOCK:
+                        deals_l = self._fetch_deals_for_reconciliation(tickets=missing_tkts, days=2)
                 recon_step = self.state_mgr.reconcile_with_mt5(
-                    pos_l, ord_l, magic_number=int(self.cfg.get("SCANNER_MAGIC_NUMBER", 20260991))
+                    pos_l, ord_l, history_deals=deals_l, magic_number=int(self.cfg.get("SCANNER_MAGIC_NUMBER", 20260991))
                 )
                 for tr in (recon_step.get("transitions") or []):
                     if tr.get("to") == STATE_COMPLETED:
@@ -442,12 +502,25 @@ class AutoExecutionMonitor:
                 extra_zones=candidates,
             )
 
+            focus_tp = eff_dec.get("best_trade_plan") if isinstance(eff_dec, dict) and isinstance(eff_dec.get("best_trade_plan"), dict) else None
+            focus_zid = str(focus_tp.get("zone_id") or "").strip() if focus_tp else ""
+            focus_dir = str(focus_tp.get("direction") or "").strip().upper() if focus_tp else ""
+
+            eval_candidates = list(candidates[:12])
+            if focus_zid and focus_zid not in {str(c.get("zone_id") or "").strip() for c in eval_candidates}:
+                focus_cand = next((c for c in candidates[12:] if str(c.get("zone_id") or "").strip() == focus_zid), None)
+                if focus_cand is not None:
+                    if len(eval_candidates) < 12:
+                        eval_candidates.append(focus_cand)
+                    else:
+                        eval_candidates[-1] = focus_cand
+
             best_eval: Optional[Dict[str, Any]] = None
             evaluated_list: List[Dict[str, Any]] = []
             ready_market_eval: Optional[Dict[str, Any]] = None
             ready_pending_candidates: List[tuple] = []
 
-            for cand_z in candidates[:12]:
+            for cand_z in eval_candidates:
                 val_res = validate_trade_candidate(
                     zone_in=cand_z,
                     mt5_api=self.mt5,
@@ -479,9 +552,21 @@ class AutoExecutionMonitor:
             if ready_market_eval is not None:
                 best_eval = ready_market_eval
             elif ready_pending_candidates:
+                if focus_zid:
+                    def _rp_sort_key(item: tuple) -> tuple:
+                        _ev = item[1]
+                        _z = _ev.get("zone") or {}
+                        _htf_strong = bool(_ev.get("strong_zone_validated") and ("H4" in str(_z.get("timeframe") or "").upper()) and ("H1" in str(_z.get("timeframe") or "").upper()))
+                        return (
+                            0 if _htf_strong else 1,
+                            0 if str(_ev.get("zone_id") or "").strip() == focus_zid else 1,
+                            0 if (focus_dir in ("BUY", "SELL") and str((_ev.get("trade_plan") or {}).get("direction") or "").upper() == focus_dir) else 1,
+                            -float(_z.get("score") or 0.0),
+                        )
+                    ready_pending_candidates.sort(key=_rp_sort_key)
                 best_eval = ready_pending_candidates[0][1]
             elif evaluated_list:
-                # Prioritaskan kandidat pengganti yang masih aktif/valid dibanding zona invalid/missed
+                # Prioritaskan kandidat pengganti yang masih aktif/valid dibanding zona invalid/missed, selaraskan dengan fokus Trade Plan bila setara
                 state_rank = {
                     STATE_POSITION_ACTIVE: 0,
                     STATE_ORDER_PLACED: 1,
@@ -496,6 +581,8 @@ class AutoExecutionMonitor:
                 evaluated_list.sort(
                     key=lambda r: (
                         7 if str(r.get("reason_code") or "") == "ZONE_TOO_FAR" else state_rank.get(str(r.get("state")), 9),
+                        0 if (focus_zid and str(r.get("zone_id") or "").strip() == focus_zid) else 1,
+                        0 if (focus_dir in ("BUY", "SELL") and str((r.get("trade_plan") or {}).get("direction") or "").upper() == focus_dir) else 1,
                         -float((r.get("zone") or {}).get("score") or 0.0),
                     )
                 )

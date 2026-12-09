@@ -247,12 +247,17 @@ def format_probability_summary(
     ev_r = float(prob_res.get("ev_r", 0.0))
     edge_pct = float(prob_res.get("edge_pct", 0.0))
     n_samp = int(prob_res.get("sample_size", 0))
+    min_cal = int(prob_res.get("min_calibrated_samples", 20))
     conf_lbl = str(prob_res.get("confidence", "PRIOR_ONLY"))
 
     if not detailed:
+        if not prob_res.get("is_calibrated"):
+            n_tag = f"n={n_samp}/{min_cal} [{conf_lbl}:LOW_SAMPLE]" if n_samp > 0 else f"n=0/{min_cal} [{conf_lbl}]"
+        else:
+            n_tag = f"n={n_samp} [{conf_lbl}]"
         return (
             f"Pwin:{p_win_pct:.0f}% (BE:{p_be_pct:.0f}%) | "
-            f"EV:{ev_r:+.2f}R | Edge:{edge_pct:+.0f}% | n={n_samp} [{conf_lbl}]"
+            f"EV:{ev_r:+.2f}R | Edge:{edge_pct:+.0f}% | {n_tag}"
         )
 
     st = prob_res.get("streak_metrics") or {}
@@ -493,6 +498,7 @@ def evaluate_setup_probability(
         "full_kelly_pct": round(full_kelly, 2),
         "quarter_kelly_pct": round(q_kelly, 2),
         "sample_size": global_total,
+        "min_calibrated_samples": min_cal,
         "effective_samples": round(n_eff, 2),
         "confidence": conf_tier,
         "is_calibrated": is_calibrated,

@@ -485,7 +485,7 @@ def deteksi_institusi_dan_ranging(df, atr):
             f"Zona Demand kecil berisiko JEBOL TERUS! DILARANG BUY lawan arah (tangkap pisau jatuh) sebelum terbentuk Sideways + CHoCH naik!"
         )
     else:
-        hasil.append("Aliran Order (Order Flow): Normal / Seimbang (tidak ada impuls satu arah ekstrem saat ini).")
+        hasil.append("Aliran Order (OHLC Proxy): Normal / Seimbang (tidak ada impuls satu arah ekstrem saat ini).")
 
     # --- 2. Deteksi Kotak Ranging / Sideways setelah Impuls + Sinyal Pembalikan (AMD / Wyckoff) ---
     found_box = None
@@ -857,7 +857,7 @@ def analisa_metode(nama, df, offset, harga):
     out.append("[LIQUIDITY POOL] " + (", ".join(pool) if pool else "tidak ada EQH/EQL dekat"))
     div = rsi_divergence(d, sw)
     out.append("[RSI DIVERGENCE - pendukung, bukan trigger] " + ("; ".join(div) if div else "tidak ada"))
-    out.append(f"[ORDER FLOW / RANGE] {deteksi_institusi_dan_ranging(d, atr)}")
+    out.append(f"[ORDER FLOW PROXY (OHLC) / RANGE] {deteksi_institusi_dan_ranging(d, atr)}")
     br = breakout_retest(d, events, atr)
     out.append("[BREAKOUT RETEST - konteks struktur] " + ("; ".join(f"{wkt(t)} {a} {lvl:.2f}: {st}" for t, a, lvl, st in br[-2:]) if br else "tidak ada breakout baru"))
 

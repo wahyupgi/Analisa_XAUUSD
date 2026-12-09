@@ -12,6 +12,7 @@ Automatic Pending Order Management (Section 14):
 from __future__ import annotations
 
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from modules.config import SYMBOL, get_auto_trading_config, is_grade_a_wait_confirm_zone
@@ -461,7 +462,16 @@ class PendingOrderManager:
         with MT5_IPC_LOCK:
             positions = list(self.mt5.positions_get(symbol=symbol) or ())
             orders = list(self.mt5.orders_get(symbol=symbol) or ())
-        self.state_mgr.reconcile_with_mt5(positions, orders, magic_number=int(self.cfg.get("SCANNER_MAGIC_NUMBER", 20260991)))
+            deals = []
+            if hasattr(self.mt5, "history_deals_get"):
+                try:
+                    now_u = datetime.now(timezone.utc)
+                    deals = list(self.mt5.history_deals_get(now_u - timedelta(days=2), now_u + timedelta(days=1)) or ())
+                except Exception:
+                    deals = []
+        self.state_mgr.reconcile_with_mt5(
+            positions, orders, history_deals=deals, magic_number=int(self.cfg.get("SCANNER_MAGIC_NUMBER", 20260991))
+        )
 
         cur_rec = self.state_mgr.get_setup(setup_id) or {}
         if cur_rec.get("state") in (STATE_POSITION_ACTIVE, STATE_ORDER_PLACED):

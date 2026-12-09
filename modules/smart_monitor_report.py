@@ -2821,6 +2821,63 @@ def _resolve_pantau_amd_info(cycle_result, snapshot):
     return "", (amd_obj or {})
 
 
+def _format_comprehensive_risk_line(data, cycle, feed_st, pos_txt, sync_t):
+    """Susun status RISK komprehensif: MT5 NoSL/Invalid + Limit Portofolio/Drawdown Harian + News High Risk."""
+    risk_head = str(data.get("critical_risk_display") or "").strip()
+    if feed_st == "DISCONNECTED" and "DISCONNECTED" not in risk_head.upper():
+        return f"MT5 DISCONNECTED [HIGH RISK] | Sync:{sync_t}"
+
+    auto_exec = cycle.get("auto_execution") if isinstance(cycle.get("auto_execution"), dict) else {}
+    pblk = auto_exec.get("portfolio_blocker") if isinstance(auto_exec.get("portfolio_blocker"), dict) else None
+    prisk = auto_exec.get("portfolio_risk") if isinstance(auto_exec.get("portfolio_risk"), dict) else {}
+    pb_code = str((pblk or {}).get("code") or "").strip()
+
+    flags = []
+    if risk_head:
+        flags.append(risk_head)
+
+    if pb_code:
+        pb_txt = str((pblk or {}).get("text") or "").strip()
+        if pb_code == "MAX_TRADES_PER_DAY" and prisk.get("trades_today") is not None:
+            flags.append(f"LIMIT:{pb_code}({int(prisk.get('trades_today') or 0)})")
+        elif pb_txt and len(pb_txt) <= 36:
+            flags.append(f"LIMIT:{pb_code}({pb_txt})")
+        else:
+            flags.append(f"LIMIT:{pb_code}")
+
+    dd_pct = safe_float(prisk.get("daily_loss_pct"), 0.0)
+    try:
+        from modules.config import get_auto_trading_config
+        default_max_dd = float(get_auto_trading_config().get("MAX_DAILY_LOSS_PERCENT", 2.0))
+    except Exception:
+        default_max_dd = 2.0
+    max_dd = safe_float(prisk.get("max_daily_loss_pct"), default_max_dd)
+    if dd_pct > 0.0:
+        if prisk.get("daily_loss_limit_reached") or (max_dd > 0.0 and dd_pct >= max_dd - 1e-9):
+            dd_tag = f"DailyDD:-{dd_pct:.2f}%/{max_dd:g}%"
+            if dd_tag not in " ".join(flags):
+                flags.append(dd_tag)
+        elif dd_pct >= max(1.0, 0.5 * max_dd):
+            flags.append(f"DailyDD:-{dd_pct:.2f}%")
+
+    news_u = str(cycle.get("news_summary") or "").upper()
+    if "NEWS RISK : HIGH" in news_u:
+        flags.append("NEWS:HIGH")
+    elif "NEWS RISK : UNKNOWN" in news_u:
+        flags.append("NEWS:UNKNOWN")
+
+    if risk_head or pb_code or prisk.get("daily_loss_limit_reached") or prisk.get("exposure_limit_reached"):
+        if risk_head and risk_head.upper().startswith("RISK"):
+            head_txt = " | ".join(flags)
+        else:
+            head_txt = f"RISK BLOCKED: {' | '.join(flags)}"
+    elif flags:
+        head_txt = f"WASPADA ({' | '.join(flags)})"
+    else:
+        head_txt = "AMAN"
+    return f"{head_txt} | {pos_txt}"
+
+
 def format_smart_monitor_dashboard_with_meta(cycle_result, recent_events=None):
     """
     Dashboard terpadu TradingView-style Price Widget + Smart Monitor untuk in-place refresh `pantau`.
@@ -3024,16 +3081,26 @@ def format_smart_monitor_dashboard_with_meta(cycle_result, recent_events=None):
 
     signal_disp = str(data.get("signal_display") or data.get("signal") or "WAIT").upper()
     reason_disp = str(data.get("reason") or "WAIT").replace("\n", " ").strip()
-    risk_head_d = str(data.get("critical_risk_display") or "").strip()
-    if feed_st == "DISCONNECTED" and "DISCONNECTED" not in risk_head_d.upper():
-        risk_line_dash = f"MT5 DISCONNECTED [HIGH RISK] | Sync:{sync_dash_t}"
-    elif risk_head_d:
-        risk_line_dash = f"{risk_head_d} | {pos_txt}"
-    else:
-        risk_line_dash = f"AMAN | {pos_txt}"
+    risk_line_dash = _format_comprehensive_risk_line(data, cycle, feed_st, pos_txt, sync_dash_t)
     news_sum = str(cycle.get("news_summary") or "").strip()
 
-    # 1-line ENTRY STATUS (terpisah dari TRACKED POS; BUY/SELL VALID hanya jika confirmed; else NO VALID ENTRY + short code)
+    best_tp_dash = data.get("best_trade_plan") if isinstance(data.get("best_trade_plan"), dict) else None
+    if best_tp_dash:
+        best_tp_dash = refresh_trade_plan_live_state(
+            best_tp_dash,
+            live_price=live_p if live_p > 0 else price_val,
+            bid=tk.get("bid"),
+            ask=tk.get("ask"),
+            is_closed=(str(feed_st or "").upper() in ("CLOSED", "MARKET_CLOSED")),
+            m5_eval_status=m5,
+            mt5_orders_snapshot=mt5_snap,
+            htf_conflict=bool(data.get("htf_conflict")),
+            h4_bias=h4,
+        )
+    _ae_pblk_d = ((cycle.get("auto_execution") or {}).get("portfolio_blocker") if isinstance(cycle.get("auto_execution"), dict) else None)
+    _pb_code_d = str((_ae_pblk_d or {}).get("code") or "").strip() if isinstance(_ae_pblk_d, dict) else ""
+
+    # 1-line ENTRY STATUS (terpisah dari TRACKED POS; BUY/SELL VALID hanya jika confirmed; selaraskan dengan PENDING LIMIT READY)
     entry_sig_dash = str(data.get("entry_signal") or signal_disp).upper()
     _cp = data.get("plan") if isinstance(data.get("plan"), dict) else {}
     _ps = data.get("pending_setup") if isinstance(data.get("pending_setup"), dict) else {}
@@ -3048,7 +3115,18 @@ def format_smart_monitor_dashboard_with_meta(cycle_result, recent_events=None):
         entry_status_dash = f"{entry_sig_dash} VALID"
     else:
         blk_d = "MARKET_CLOSED" if feed_st == "CLOSED" else str(data.get("entry_blocker_code") or resolve_entry_blocker_code(reason_disp, market_status=feed_st))
-        if blk_d == "HTF_CONFLICT" and m5 in ("CONFIRMED", "UNCONFIRMED", "DATA_UNAVAILABLE"):
+        if _pb_code_d:
+            entry_status_dash = f"NO VALID ENTRY ({blk_d} | {_pb_code_d})"
+        elif (
+            feed_st != "CLOSED"
+            and isinstance(best_tp_dash, dict)
+            and str(best_tp_dash.get("status") or "").upper() == "READY"
+            and str(best_tp_dash.get("entry_method") or "").upper() == "PENDING_LIMIT"
+            and safe_float(best_tp_dash.get("planned_entry") or best_tp_dash.get("entry"), 0.0) > 0
+        ):
+            _lim_px_d = safe_float(best_tp_dash.get("planned_entry") or best_tp_dash.get("entry"), 0.0)
+            entry_status_dash = f"NO MARKET ENTRY ({blk_d}) | LIMIT READY @ {_lim_px_d:.2f}"
+        elif blk_d == "HTF_CONFLICT" and m5 in ("CONFIRMED", "UNCONFIRMED", "DATA_UNAVAILABLE"):
             entry_status_dash = f"NO VALID ENTRY ({blk_d} | M5 {m5})"
         else:
             entry_status_dash = f"NO VALID ENTRY ({blk_d})"
@@ -3116,23 +3194,15 @@ def format_smart_monitor_dashboard_with_meta(cycle_result, recent_events=None):
         if (snr_m30_d and snr_m30_d not in ("N/A", "UNKNOWN", "UNCONFIRMED", "NO_DATA", "DATA UNAVAILABLE") and snr_m30_d != m30)
         else f"M30(SMC)={m30}"
     )
-    best_tp_dash = data.get("best_trade_plan") if isinstance(data.get("best_trade_plan"), dict) else None
-    if best_tp_dash:
-        best_tp_dash = refresh_trade_plan_live_state(
-            best_tp_dash,
-            live_price=live_p if live_p > 0 else price_val,
-            bid=tk.get("bid"),
-            ask=tk.get("ask"),
-            is_closed=(str(feed_st or "").upper() in ("CLOSED", "MARKET_CLOSED")),
-            m5_eval_status=m5,
-            mt5_orders_snapshot=mt5_snap,
-            htf_conflict=bool(data.get("htf_conflict")),
-            h4_bias=h4,
-        )
     _pend_same_dash = bool(
         _pend_txt_d and best_tp_dash
         and str(best_tp_dash.get("zone_id") or "") == str(_ps.get("zone_id") or "")
         and str(best_tp_dash.get("status") or "").upper() == "READY"
+    )
+    _tp_broker_tag_d = (
+        f"EXEC_BLOCKED:{_pb_code_d}"
+        if (_pb_code_d and isinstance(best_tp_dash, dict) and str(best_tp_dash.get("status") or "").upper() == "READY")
+        else (str(_ps.get("status") or "") if _pend_same_dash else None)
     )
     _act_zid_dash = shown_active_z_dash.get("zone_id") if isinstance(shown_active_z_dash, dict) else None
     _tp_dash_lines = format_trade_plan_lines(
@@ -3141,7 +3211,7 @@ def format_smart_monitor_dashboard_with_meta(cycle_result, recent_events=None):
         why_prefix="   WHY PLAN  : ",
         width=term_w,
         include_source=True,
-        broker_tag=(str(_ps.get("status") or "") if _pend_same_dash else None),
+        broker_tag=_tp_broker_tag_d,
         skip_why_for_zone_id=_act_zid_dash,
         h4_bias=h4,
         include_id=False,
@@ -3294,13 +3364,41 @@ def format_smart_monitor_report(cycle_result):
     p_tp1 = safe_float(plan_dict.get("tp1"), 0.0)
     p_rr = safe_float(plan_dict.get("rr"), 0.0)
 
+    cycle_rep = cycle_result if isinstance(cycle_result, dict) else {}
+    best_tp_rep = data.get("best_trade_plan") if isinstance(data.get("best_trade_plan"), dict) else None
+    if best_tp_rep:
+        best_tp_rep = refresh_trade_plan_live_state(
+            best_tp_rep,
+            live_price=safe_float(data.get("price"), 0.0),
+            bid=bid_r if bid_r > 0 else None,
+            ask=ask_r if ask_r > 0 else None,
+            is_closed=is_mkt_closed_rep,
+            m5_eval_status=m5,
+            mt5_orders_snapshot=mt5_snap,
+            htf_conflict=bool(data.get("htf_conflict")),
+            h4_bias=h4,
+        )
+    _ae_pblk_r = ((cycle_rep.get("auto_execution") or {}).get("portfolio_blocker") if isinstance(cycle_rep.get("auto_execution"), dict) else None)
+    _pb_code_r = str((_ae_pblk_r or {}).get("code") or "").strip() if isinstance(_ae_pblk_r, dict) else ""
+
     if mkt_lbl == "OPEN" and signal in ("BUY", "SELL") and p_ent > 0 and p_sl > 0 and p_tp1 > 0:
         entry_line = f"{signal} VALID | E {p_ent:.2f} | SetupSL {p_sl:.2f} | TP1 {p_tp1:.2f} | RR 1:{p_rr:.1f}"
     elif mkt_lbl == "OPEN" and signal in ("BUY", "SELL"):
         entry_line = f"{signal} VALID"
     else:
         blk = "MARKET_CLOSED" if is_mkt_closed_rep else str(data.get("entry_blocker_code") or resolve_entry_blocker_code(main_reason, market_status=mkt_lbl))
-        if blk == "HTF_CONFLICT" and m5 in ("CONFIRMED", "UNCONFIRMED", "DATA_UNAVAILABLE"):
+        if _pb_code_r:
+            entry_line = f"NO VALID ENTRY ({blk} | {_pb_code_r})"
+        elif (
+            mkt_lbl == "OPEN"
+            and isinstance(best_tp_rep, dict)
+            and str(best_tp_rep.get("status") or "").upper() == "READY"
+            and str(best_tp_rep.get("entry_method") or "").upper() == "PENDING_LIMIT"
+            and safe_float(best_tp_rep.get("planned_entry") or best_tp_rep.get("entry"), 0.0) > 0
+        ):
+            _lim_px_r = safe_float(best_tp_rep.get("planned_entry") or best_tp_rep.get("entry"), 0.0)
+            entry_line = f"NO MARKET ENTRY ({blk}) | LIMIT READY @ {_lim_px_r:.2f}"
+        elif blk == "HTF_CONFLICT" and m5 in ("CONFIRMED", "UNCONFIRMED", "DATA_UNAVAILABLE"):
             entry_line = f"NO VALID ENTRY ({blk} | M5 {m5})"
         else:
             entry_line = f"NO VALID ENTRY ({blk})"
@@ -3433,8 +3531,8 @@ def format_smart_monitor_report(cycle_result):
     ord_c = int(safe_float(acc.get("pending_orders"), len(mt5_snap.get("orders") or [])))
     nosl_c = int(mt5_risk.get("positions_without_sl_count", safe_float(acc.get("position_without_sl"), 0))) + int(mt5_risk.get("pending_without_sl_count", safe_float(acc.get("pending_without_sl"), 0)))
     sync_rep_t = format_mt5_sync_short(mt5_snap, fallback_ts=snap_ts_rep)
-    risk_head = str(data.get("critical_risk_display") or "").strip()
-    risk_line = f"{risk_head} | Pos:{pos_c} Pend:{ord_c} NoSL:{nosl_c} | Sync:{sync_rep_t}" if risk_head else f"AMAN | Pos:{pos_c} Pend:{ord_c} NoSL:{nosl_c} | Sync:{sync_rep_t}"
+    feed_st_rep = "DISCONNECTED" if (str(snapshot.get("snapshot_status") or "").upper() == "MT5_DISCONNECTED" or acc.get("connected") is False) else mkt_lbl
+    risk_line = _format_comprehensive_risk_line(data, cycle_rep, feed_st_rep, f"Pos:{pos_c} Pend:{ord_c} NoSL:{nosl_c} | Sync:{sync_rep_t}", sync_rep_t)
 
     tracked_pos_rep = data.get("tracked_position") if isinstance(data.get("tracked_position"), dict) else None
     h1_dir_rep = (
@@ -3448,23 +3546,15 @@ def format_smart_monitor_report(cycle_result):
         if (snr_m30_rep and snr_m30_rep not in ("N/A", "UNKNOWN", "UNCONFIRMED", "NO_DATA", "DATA UNAVAILABLE") and snr_m30_rep != m30)
         else f"M30(SMC)={m30}"
     )
-    best_tp_rep = data.get("best_trade_plan") if isinstance(data.get("best_trade_plan"), dict) else None
-    if best_tp_rep:
-        best_tp_rep = refresh_trade_plan_live_state(
-            best_tp_rep,
-            live_price=safe_float(data.get("price"), 0.0),
-            bid=bid_r if bid_r > 0 else None,
-            ask=ask_r if ask_r > 0 else None,
-            is_closed=is_mkt_closed_rep,
-            m5_eval_status=m5,
-            mt5_orders_snapshot=mt5_snap,
-            htf_conflict=bool(data.get("htf_conflict")),
-            h4_bias=h4,
-        )
     _pend_same_rep = bool(
         pend_line and best_tp_rep
         and str(best_tp_rep.get("zone_id") or "") == str(pending_s.get("zone_id") or "")
         and str(best_tp_rep.get("status") or "").upper() == "READY"
+    )
+    _tp_broker_tag_r = (
+        f"EXEC_BLOCKED:{_pb_code_r}"
+        if (_pb_code_r and isinstance(best_tp_rep, dict) and str(best_tp_rep.get("status") or "").upper() == "READY")
+        else (str(pending_s.get("status") or "") if _pend_same_rep else None)
     )
     term_w_rep = get_terminal_width(default=100, min_width=64, max_width=120)
     div_rep = "=" * min(70, term_w_rep)
@@ -3475,7 +3565,7 @@ def format_smart_monitor_report(cycle_result):
         why_prefix="  WHY PLAN   : ",
         width=term_w_rep,
         include_source=True,
-        broker_tag=(str(pending_s.get("status") or "") if _pend_same_rep else None),
+        broker_tag=_tp_broker_tag_r,
         skip_why_for_zone_id=_act_zid_rep,
         h4_bias=h4,
         include_id=False,

@@ -8979,6 +8979,14 @@ def generate_smc_trade_plan(
             "is_expired": bool(matched_early.get("is_expired")),
         }
 
+    ref_atr_z = zd.get("atr_value")
+    if not ref_atr_z and frames and "H1" in frames and "ATR14" in frames["H1"].columns:
+        try:
+            ref_atr_z = float(frames["H1"]["ATR14"].iloc[-1])
+        except Exception:
+            ref_atr_z = 0.0
+    atr_num = float(ref_atr_z) if (isinstance(ref_atr_z, (int, float)) and math.isfinite(ref_atr_z) and ref_atr_z > 0) else 0.0
+
     # Mode Conflict/Sideways Mid-Zone 50% Limit pada SMC (selaras dengan Auto Execution)
     eff_min_rr_smc = float(RR_MIN)
     try:
@@ -9000,7 +9008,16 @@ def generate_smc_trade_plan(
                 has_explicit_htf_conflict=(htf_conflict or m30_bad),
             )
         ):
-            _mz_smc_lvls = compute_midzone_scalp_levels(zd, spread=eff_spread, cfg=_acfg_smc, digits=digits)
+            _mz_smc_lvls = compute_midzone_scalp_levels(
+                zd,
+                spread=eff_spread,
+                cfg=_acfg_smc,
+                digits=digits,
+                atr=atr_num,
+                frames=frames,
+                opposing_zones=opposing_zones,
+                snr_context=snr_context,
+            )
             if _mz_smc_lvls.get("valid"):
                 _mid_e_smc = float(_mz_smc_lvls["entry_price"])
                 _ref_m_smc = float(ask_v if (demand and ask_v) else (bid_v if ((not demand) and bid_v) else price))
@@ -9010,7 +9027,7 @@ def generate_smc_trade_plan(
                         "entry": _mid_e_smc,
                         "sl": float(_mz_smc_lvls["sl"]),
                         "tp1": float(_mz_smc_lvls["tp1"]),
-                        "tp2": 0.0,
+                        "tp2": float(_mz_smc_lvls.get("tp2") or 0.0),
                         "ready": True,
                         "is_expired": False,
                         "is_midzone_limit": True,
@@ -9019,14 +9036,6 @@ def generate_smc_trade_plan(
                     eff_min_rr_smc = min(eff_min_rr_smc, float(_acfg_smc.get("MIN_RR", 1.0)))
     except Exception:
         pass
-
-    ref_atr_z = zd.get("atr_value")
-    if not ref_atr_z and frames and "H1" in frames and "ATR14" in frames["H1"].columns:
-        try:
-            ref_atr_z = float(frames["H1"]["ATR14"].iloc[-1])
-        except Exception:
-            ref_atr_z = 0.0
-    atr_num = float(ref_atr_z) if (isinstance(ref_atr_z, (int, float)) and math.isfinite(ref_atr_z) and ref_atr_z > 0) else 0.0
 
     def _compute_smc_levels(planned_e: float) -> Dict[str, Any]:
         try:

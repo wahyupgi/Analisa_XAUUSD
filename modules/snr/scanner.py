@@ -469,7 +469,15 @@ def generate_snr_trade_plan(
                 "invalidation_price": struct_inv,
                 "is_valid": True,
             }
-            _mz_lvls = compute_midzone_scalp_levels(_mz_cand_s, spread=spread_pts, cfg=_acfg_snr, digits=digits)
+            _mz_lvls = compute_midzone_scalp_levels(
+                _mz_cand_s,
+                spread=spread_pts,
+                cfg=_acfg_snr,
+                digits=digits,
+                atr=safe_float(z.get("ref_atr"), 0.0),
+                frames={"M5": clean_m5_tp} if clean_m5_tp is not None else None,
+                opposing_zones=opposing,
+            )
             if _mz_lvls.get("valid"):
                 _mid_e = float(_mz_lvls["entry_price"])
                 _ref_m = float(ask_v if (direction == "BUY" and ask_v) else (bid_v if (direction == "SELL" and bid_v) else price))
@@ -479,7 +487,7 @@ def generate_snr_trade_plan(
                         "entry": _mid_e,
                         "sl": float(_mz_lvls["sl"]),
                         "tp1": float(_mz_lvls["tp1"]),
-                        "tp2": 0.0,
+                        "tp2": float(_mz_lvls.get("tp2") or 0.0),
                         "ready": True,
                         "is_expired": False,
                         "is_midzone_limit": True,

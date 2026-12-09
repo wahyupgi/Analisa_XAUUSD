@@ -388,7 +388,7 @@ def format_orderflow_summary(of_res: Optional[Dict[str, Any]], detailed: bool = 
             "Data Source        : UNAVAILABLE (menunggu tick/candle M5 atau koneksi MT5)",
             "=" * 64,
         ])
-    src_tag = "TICK" if of_res.get("data_source") == "MT5_TICKS" else "OHLC"
+    src_tag = "TICK" if of_res.get("data_source") == "MT5_TICKS" else "OHLC_PROXY"
     bias = str(of_res.get("bias") or "NEUTRAL").upper()
     state_lbl = str(of_res.get("state_label") or "BALANCED").upper()
     delta_pct = int(round(float(of_res.get("delta_ratio_recent") or 0.0) * 100.0))

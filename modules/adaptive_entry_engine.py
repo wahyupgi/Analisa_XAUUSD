@@ -594,6 +594,142 @@ def evaluate_m5_triggers(
     }
 
 
+def _extract_session_liquidity_levels(
+    frames: Optional[Dict[str, pd.DataFrame]],
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, float]:
+    """Ekstrak level likuiditas sesi (Asia High/Low & PDH/PDL) secara aman dari frame M5/M15."""
+    if not isinstance(frames, dict):
+        return {}
+    df_m5 = frames.get("M5")
+    df_m15 = frames.get("M15")
+    if (df_m5 is None or len(df_m5) == 0) and (df_m15 is None or len(df_m15) == 0):
+        return {}
+    try:
+        from modules.config import SERVER_UTC_OFFSET_JAM
+        from modules.session_amd_engine import analyze_session_amd
+
+        srv_off = float((cfg or {}).get("SERVER_UTC_OFFSET_JAM", SERVER_UTC_OFFSET_JAM) or 0.0)
+        amd = analyze_session_amd(df_m5, frames=frames, server_offset_hours=srv_off)
+        out: Dict[str, float] = {}
+        name_map = {
+            "ASIA HIGH": "asia_high",
+            "ASIA LOW": "asia_low",
+            "PDH": "pdh",
+            "PDL": "pdl",
+        }
+        for lv in (amd.get("levels") or []):
+            if not isinstance(lv, dict):
+                continue
+            k = name_map.get(str(lv.get("name") or "").strip().upper())
+            px = float(lv.get("price") or 0.0)
+            if k and math.isfinite(px) and px > 0:
+                out[k] = px
+        return out
+    except Exception:
+        return {}
+
+
+def validate_tp_against_structure(
+    direction: str,
+    entry_price: float,
+    sl_price: float,
+    tp1: float,
+    tp2: float = 0.0,
+    frames: Optional[Dict[str, pd.DataFrame]] = None,
+    opposing_zones: Optional[List[Any]] = None,
+    snr_context: Optional[Dict[str, Any]] = None,
+    atr: float = 0.0,
+    min_rr: float = 1.0,
+    digits: int = 2,
+) -> Dict[str, Any]:
+    """
+    Validasi TP1 terhadap penghalang struktural (zona opposing SMC/SNR & swing HTF H1/H4)
+    serta isi TP2 dari target struktural berikutnya bila masih 0.
+    """
+    dir_u = str(direction or "").strip().upper()
+    demand = (dir_u == "BUY")
+    risk_dist = abs(float(entry_price) - float(sl_price))
+    res: Dict[str, Any] = {
+        "tp1": round(float(tp1), digits) if tp1 > 0 else 0.0,
+        "tp2": round(float(tp2), digits) if tp2 > 0 else 0.0,
+        "barrier_blocked": False,
+        "barrier_price": 0.0,
+        "clean_rr": round(abs(float(tp1) - float(entry_price)) / risk_dist, 2) if (risk_dist > 0 and tp1 > 0) else 0.0,
+        "tp_source": "FIXED_RR",
+    }
+    if dir_u not in ("BUY", "SELL") or entry_price <= 0 or sl_price <= 0 or tp1 <= 0 or risk_dist <= 0:
+        return res
+
+    tp_buf = 0.30
+    htf_frames = {
+        tf: frames[tf]
+        for tf in ("H1", "H4")
+        if isinstance(frames, dict) and frames.get(tf) is not None and len(frames[tf]) > 0
+    }
+    major_targets = _structural_targets(
+        htf_frames,
+        "DEMAND" if demand else "SUPPLY",
+        entry_price,
+        opposing_zones=opposing_zones,
+        snr_context=snr_context,
+        atr=None,
+    )
+    # Hindari fallback sintetis saat htf_frames kosong: hanya cek barrier nyata (zona opposing + swing H1/H4)
+    if not major_targets and not opposing_zones and not isinstance(snr_context, dict):
+        major_targets = []
+
+    barriers: List[float] = []
+    for t in major_targets:
+        if demand and t > entry_price + tp_buf + 0.05:
+            barriers.append(float(t))
+        elif (not demand) and 0 < t < entry_price - tp_buf - 0.05:
+            barriers.append(float(t))
+
+    if barriers:
+        nearest_bar = min(barriers) if demand else max(barriers)
+        adj_tp1 = round(nearest_bar - tp_buf if demand else nearest_bar + tp_buf, digits)
+        is_closer = (adj_tp1 < res["tp1"] - 0.10) if demand else (adj_tp1 > res["tp1"] + 0.10)
+        if is_closer and ((demand and adj_tp1 > entry_price) or ((not demand) and adj_tp1 < entry_price)):
+            adj_rr = round(abs(adj_tp1 - entry_price) / risk_dist, 2)
+            if adj_rr >= float(min_rr) - 1e-9:
+                old_tp1 = res["tp1"]
+                res["tp1"] = adj_tp1
+                res["clean_rr"] = adj_rr
+                res["tp_source"] = "STRUCTURAL_CLAMPED"
+                if res["tp2"] <= 0.0 and abs(old_tp1 - adj_tp1) >= max(1.0, 0.3 * float(atr or 0.0)):
+                    res["tp2"] = old_tp1
+            else:
+                res["barrier_blocked"] = True
+                res["barrier_price"] = round(nearest_bar, digits)
+                res["clean_rr"] = adj_rr
+                return res
+
+    # Lengkapi TP2 dari struktur (M15/M30/H1/H4 + opposing zones) bila masih 0
+    if res["tp2"] <= 0.0:
+        struct_frames = {
+            tf: frames[tf]
+            for tf in ("M15", "M30", "H1", "H4")
+            if isinstance(frames, dict) and frames.get(tf) is not None and len(frames[tf]) > 0
+        }
+        all_targets = _structural_targets(
+            struct_frames,
+            "DEMAND" if demand else "SUPPLY",
+            entry_price,
+            opposing_zones=opposing_zones,
+            snr_context=snr_context,
+            atr=float(atr) if atr and atr > 0 else None,
+        ) if (struct_frames or opposing_zones or isinstance(snr_context, dict)) else []
+        min_tp2_gap = max(1.5, 0.5 * float(atr or 0.0))
+        for t in all_targets:
+            cand_tp2 = round(float(t) - tp_buf if demand else float(t) + tp_buf, digits)
+            if (demand and cand_tp2 >= res["tp1"] + min_tp2_gap) or ((not demand) and 0 < cand_tp2 <= res["tp1"] - min_tp2_gap):
+                res["tp2"] = cand_tp2
+                break
+
+    return res
+
+
 def compute_setup_sl_tp_levels(
     zone_in: Any,
     entry_price: float,
@@ -678,6 +814,24 @@ def compute_setup_sl_tp_levels(
         else:
             tp1 = round(entry_price + (min_rr * risk_dist) if demand else entry_price - (min_rr * risk_dist), 2)
 
+    if bool(conf.get("VALIDATE_TP_AGAINST_STRUCTURE", True)) and sl > 0 and tp1 > 0:
+        tp_val = validate_tp_against_structure(
+            direction="BUY" if demand else "SELL",
+            entry_price=entry_price,
+            sl_price=sl,
+            tp1=tp1,
+            tp2=tp2,
+            frames=frames,
+            opposing_zones=opposing_zones,
+            snr_context=snr_context,
+            atr=float(getattr(zone, "atr_value", 0.0) or 0.0),
+            min_rr=min_rr,
+            digits=2,
+        )
+        if not tp_val.get("barrier_blocked"):
+            tp1 = float(tp_val["tp1"])
+            tp2 = float(tp_val["tp2"])
+
     return {
         "sl": round(sl, 2) if sl > 0 else 0.0,
         "tp1": round(tp1, 2) if tp1 > 0 else 0.0,
@@ -720,12 +874,17 @@ def compute_midzone_scalp_levels(
     spread: float = 0.0,
     cfg: Optional[Dict[str, Any]] = None,
     digits: int = 2,
+    atr: float = 0.0,
+    liquidity_levels: Optional[Dict[str, float]] = None,
+    frames: Optional[Dict[str, pd.DataFrame]] = None,
+    opposing_zones: Optional[List[Any]] = None,
+    snr_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     Hitung level presisi untuk mode Conflict/Sideways Mid-Zone 50% Limit:
     - Entry  : tepat di tengah-tengah zona ((lo + hi) / 2) — bukan di awal zona, bukan di akhir zona.
-    - SL     : tipis tepat di luar batas belakang zona (lo - buffer untuk BUY, hi + buffer untuk SELL).
-    - TP1    : tipis tepat di luar batas depan zona secara simetris 1:1 (hi + buffer untuk BUY, lo - buffer untuk SELL).
+    - SL     : di luar batas belakang zona + buffer adaptif (min config, ATR, & proteksi likuiditas Asia High/Low).
+    - TP1    : keluar tepi depan zona sesuai RR target, tervalidasi terhadap struktur lawan.
     """
     conf = cfg or get_auto_trading_config()
     zone = _ensure_zone_obj(zone_in)
@@ -741,22 +900,73 @@ def compute_midzone_scalp_levels(
         return {"valid": False, "reason": f"Lebar zona ({width:.2f} USD) melebihi batas mid-zone ({max_w:.2f} USD)"}
 
     mid_entry = round((lo + hi) / 2.0, digits)
-    base_buf = float(conf.get("CONFLICT_MIDZONE_SL_BUFFER", 0.60))
-    eff_buf = round(max(base_buf, max(0.0, float(spread or 0.0)) + 0.30), digits)
+    eff_atr = float(atr or 0.0)
+    if eff_atr <= 0.0:
+        eff_atr = float(getattr(zone, "atr_value", 0.0) or 0.0)
+    if eff_atr <= 0.0 and isinstance(zone_in, dict):
+        eff_atr = float(zone_in.get("ref_atr") or zone_in.get("atr_value") or 0.0)
+
+    base_buf = float(conf.get("CONFLICT_MIDZONE_SL_BUFFER", 1.50))
+    atr_mult = float(conf.get("CONFLICT_MIDZONE_SL_ATR_MULT", 0.15))
+    atr_buf = min(3.5, max(0.0, eff_atr * atr_mult)) if eff_atr > 0.0 else 0.0
+    eff_buf = round(max(base_buf, atr_buf, max(0.0, float(spread or 0.0)) + 0.30), digits)
 
     outer_back = lo if demand else hi
+    liq_lvls = liquidity_levels if isinstance(liquidity_levels, dict) else _extract_session_liquidity_levels(frames, cfg=conf)
+    if isinstance(liq_lvls, dict) and liq_lvls:
+        liq_buf = float(conf.get("CONFLICT_MIDZONE_LIQ_BUFFER", 1.50))
+        if not demand:
+            for k in ("asia_high", "pdh"):
+                lvl = float(liq_lvls.get(k) or 0.0)
+                if lvl > 0.0 and (outer_back - 1.0) <= lvl <= (outer_back + 2.5):
+                    outer_back = max(outer_back, lvl)
+                    eff_buf = round(max(eff_buf, liq_buf), digits)
+        else:
+            for k in ("asia_low", "pdl"):
+                lvl = float(liq_lvls.get(k) or 0.0)
+                if lvl > 0.0 and (outer_back - 2.5) <= lvl <= (outer_back + 1.0):
+                    outer_back = min(outer_back, lvl)
+                    eff_buf = round(max(eff_buf, liq_buf), digits)
+
     sl = round(outer_back - eff_buf if demand else outer_back + eff_buf, digits)
     risk_dist = round(abs(mid_entry - sl), digits)
     if risk_dist <= 0.30 or risk_dist > max_sl + 1e-6:
         return {"valid": False, "reason": f"Jarak SL mid-zone ({risk_dist:.2f} USD) di luar batas aman (maks {max_sl:.2f} USD)"}
 
-    target_rr = max(1.0, float(conf.get("MIN_RR", 1.0)), float(conf.get("TP1_RR", 1.0)))
+    min_rr_eff = max(1.0, float(conf.get("MIN_RR", 1.0)))
+    target_rr = max(min_rr_eff, float(conf.get("TP1_RR", 1.0)))
     tp1 = round(mid_entry + (target_rr * risk_dist) if demand else mid_entry - (target_rr * risk_dist), digits)
     # Pastikan TP1 benar-benar jatuh di luar tepi depan zona
     if demand and tp1 <= hi:
         tp1 = round(hi + eff_buf, digits)
     elif (not demand) and tp1 >= lo:
         tp1 = round(lo - eff_buf, digits)
+
+    tp2 = 0.0
+    if bool(conf.get("VALIDATE_TP_AGAINST_STRUCTURE", True)) and (opposing_zones or isinstance(snr_context, dict) or frames):
+        tp_val = validate_tp_against_structure(
+            direction="BUY" if demand else "SELL",
+            entry_price=mid_entry,
+            sl_price=sl,
+            tp1=tp1,
+            tp2=0.0,
+            frames=frames,
+            opposing_zones=opposing_zones,
+            snr_context=snr_context,
+            atr=eff_atr,
+            min_rr=min_rr_eff,
+            digits=digits,
+        )
+        if tp_val.get("barrier_blocked"):
+            return {
+                "valid": False,
+                "reason": (
+                    f"TP1 terhalang struktur lawan ({tp_val['barrier_price']:.2f}); "
+                    f"RR bersih 1:{tp_val['clean_rr']:.2f} < 1:{min_rr_eff:g}"
+                ),
+            }
+        tp1 = float(tp_val["tp1"])
+        tp2 = float(tp_val["tp2"])
 
     reward_dist = round(abs(tp1 - mid_entry), digits)
     rr_val = round(reward_dist / risk_dist, 2) if risk_dist > 0 else 0.0
@@ -765,7 +975,7 @@ def compute_midzone_scalp_levels(
         "entry_price": mid_entry,
         "sl": sl,
         "tp1": tp1,
-        "tp2": 0.0,
+        "tp2": tp2,
         "risk": risk_dist,
         "reward": reward_dist,
         "rr": rr_val,
@@ -966,7 +1176,15 @@ def evaluate_entry_paths_for_zone(
     ):
         min_sc_mz = float(conf.get("CONFLICT_MIDZONE_MIN_SCORE", 70.0))
         z_score_mz = float(getattr(zone, "score", 0.0) or 0.0)
-        mid_lvls = compute_midzone_scalp_levels(zone, spread=float(spread or 0.0), cfg=conf)
+        mid_lvls = compute_midzone_scalp_levels(
+            zone,
+            spread=float(spread or 0.0),
+            cfg=conf,
+            atr=float(getattr(zone, "atr_value", 0.0) or 0.0),
+            frames=frames,
+            opposing_zones=opposing_zones,
+            snr_context=snr_context,
+        )
         if z_score_mz >= min_sc_mz and mid_lvls.get("valid"):
             mid_px = float(mid_lvls["entry_price"])
             ref_mkt_mz = float(
@@ -1001,7 +1219,7 @@ def evaluate_entry_paths_for_zone(
                         "entry_price": mid_px,
                         "sl": mid_lvls["sl"],
                         "tp1": mid_lvls["tp1"],
-                        "tp2": 0.0,
+                        "tp2": float(mid_lvls.get("tp2") or 0.0),
                         "risk": mid_lvls["risk"],
                         "reward": mid_lvls["reward"],
                         "rr": mid_lvls["rr"],
@@ -1010,7 +1228,7 @@ def evaluate_entry_paths_for_zone(
                         "entry_price": mid_px,
                         "sl": mid_lvls["sl"],
                         "tp1": mid_lvls["tp1"],
-                        "tp2": 0.0,
+                        "tp2": float(mid_lvls.get("tp2") or 0.0),
                         "invalidation_price": mid_lvls["invalidation_price"],
                     },
                 }

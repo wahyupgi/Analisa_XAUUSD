@@ -1066,7 +1066,8 @@ _NOISE_PATTERNS = (
 )
 
 _HIGH_IMPACT_CUES = (
-    r"\bfomc\b", r"\brate decision\b", r"\bcuts? (?:interest )?rates?\b",
+    r"\bfomc\b", r"\brate decision\b", r"\bfed (?:policy )?decision\b", r"\bfederal reserve (?:policy )?decision\b",
+    r"\bcuts? (?:interest )?rates?\b",
     r"\bhikes? (?:interest )?rates?\b", r"\bfed chair\b", r"\bnonfarm payroll(?:s)?\b",
     r"\bcpi\b", r"\bcore pce\b", r"\bconsumer price index\b", r"\bemergency\b",
     r"\bmilitary strike\b", r"\bwar\b", r"\bsurge(?:s|d)?\b", r"\bplunge(?:s|d)?\b",
@@ -2450,6 +2451,10 @@ def _risk_for_event(ev, now=None):
     return "LOW"
 
 
+_TIER1_FOMC_KEYS = {"FOMC_STATEMENT", "FOMC_RATE_DECISION", "FOMC_MINUTES"}
+FOMC_HIGH_RISK_WINDOW_MIN = 1440
+
+
 def news_risk(st, now=None):
     """Hitung tingkat risiko berita hanya dari event VERIFIED (UNVERIFIED tidak pernah dipromosikan)."""
     now = now or _now_utc()
@@ -2461,6 +2466,12 @@ def news_risk(st, now=None):
             continue
         d = (datetime.fromisoformat(ev["dt_utc"]) - now).total_seconds() / 60.0
         if ev["impact"] == "HIGH":
+            ev_key = str(ev.get("key") or "").upper()
+            ev_type = str(ev.get("event_type") or "").upper()
+            ev_name = str(ev.get("name") or "").upper()
+            is_fomc = (ev_key in _TIER1_FOMC_KEYS) or ("FOMC" in ev_type) or ("FOMC" in ev_name)
+            if is_fomc and -POST_RELEASE_WINDOW_MIN <= d <= FOMC_HIGH_RISK_WINDOW_MIN:
+                return "HIGH"
             if -POST_RELEASE_WINDOW_MIN <= d <= 120:
                 return "HIGH"
             if 0 < d <= 1440:

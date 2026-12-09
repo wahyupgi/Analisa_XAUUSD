@@ -173,7 +173,7 @@ SNR_GRADE_THRESHOLDS = {
 SNR_RISK_PARAMS = {
     "min_rr_ratio": 1.5,
     "sl_volatility_buffer_atr": 0.25,
-    "min_sl_buffer_points": 0.60,
+    "min_sl_buffer_points": 1.20,
     "max_entry_distance_atr": 0.65,
     "max_spread_points": 1.0,
     "default_spread_points": 0.25,

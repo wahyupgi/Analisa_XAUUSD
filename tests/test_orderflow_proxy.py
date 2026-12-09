@@ -308,7 +308,7 @@ class TestOrderFlowProxy(unittest.TestCase):
         self.assertEqual(of_fb["data_source"], "OHLC_PROXY")
         self.assertFalse(of_fb["trigger_valid"])
         self.assertFalse(of_fb["hold_early_pending"])
-        self.assertIn("(OHLC)", format_orderflow_summary(of_fb))
+        self.assertIn("(OHLC_PROXY)", format_orderflow_summary(of_fb))
 
         mon._cached_snapshot = {"frames": {"M5": self.df_m5_touched}}
         cli_res = handle_auto_cli_command("auto orderflow", monitor=mon)

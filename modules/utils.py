@@ -1941,7 +1941,7 @@ def evaluate_trade_plan_lifecycle(
         return _base(
             status="READY",
             zone_status="ACTIVE",
-            setup_status="READY",
+            setup_status="PENDING_READY",
             reason="MIDZONE_50PCT_LIMIT" if is_midzone_limit else "PENDING_READY",
             transition_reason="PENDING_LIMIT_READY",
             is_executable=True,
@@ -2387,7 +2387,19 @@ def build_shared_trade_plan(
             and atr_ref > 0.0 and atr_now > 0.0
             and abs(atr_now - atr_ref) / atr_ref >= _TRADE_PLAN_ATR_RECALC_RATIO
         )
-        if same_struct and same_ver and not atr_shift:
+        c_sinv_val = float(cached.get("struct_inv") or 0.0)
+        sl_buf_upgrade = bool(
+            (not cached_invalid)
+            and (not cached_sl_hit)
+            and (not is_invalid_zone)
+            and (not is_expired_zone)
+            and (not is_far_zone)
+            and atr_now >= 3.0
+            and c_sl_val > 0.0
+            and c_sinv_val > 0.0
+            and abs(c_sl_val - c_sinv_val) < 1.0
+        )
+        if same_struct and same_ver and not atr_shift and not sl_buf_upgrade:
             use_cached = True
         elif (cached_invalid or cached_sl_hit or is_invalid_zone or is_expired_zone or is_far_zone) and (setup_version is None or int(setup_version) <= cached_ver):
             # Setup terminal/breached/far pada ID + version yang sama tidak boleh auto-bump versi / aktif kembali
@@ -2396,6 +2408,8 @@ def build_shared_trade_plan(
             cur_ver = int(setup_version) if (isinstance(setup_version, int) and setup_version > cached_ver) else (cached_ver + 1)
             if not same_struct:
                 revision_reason = "STRUCTURE_CHANGED"
+            elif sl_buf_upgrade:
+                revision_reason = "SL_BUFFER_UPGRADE"
             elif atr_shift:
                 revision_reason = "ATR_SHIFT"
             else:

@@ -118,7 +118,8 @@ def validate_strong_zone(
     if actual_rr < min_rr - 1e-9:
         reasons.append(f"RR aktual ({actual_rr:.2f}) < minimum 1:{min_rr:.2f}")
     if mode_u == "EARLY_PENDING":
-        reasons.append("EARLY_PENDING dibatasi maksimal 0.01 lot")
+        ep_lim = min(0.05, float(conf.get("EARLY_PENDING_MAX_LOT", 0.01)))
+        reasons.append(f"EARLY_PENDING dibatasi maksimal {ep_lim:.2f} lot")
     elif mode_u not in ("ADAPTIVE", "ADAPTIVE_ENTRY", "CONFIRMED", "CONFIRMED_ENTRY") or not trigger_valid:
         reasons.append("Trigger ADAPTIVE_ENTRY / CONFIRMED_ENTRY belum tervalidasi")
 

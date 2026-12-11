@@ -695,6 +695,7 @@ MAX_DAILY_LOSS_PERCENT = _env_cfg("MAX_DAILY_LOSS_PERCENT", 2.0, float)
 MAX_ACTIVE_POSITIONS = _env_cfg("MAX_ACTIVE_POSITIONS", 1, int)
 MAX_ACTIVE_PENDING_ORDERS = _env_cfg("MAX_ACTIVE_PENDING_ORDERS", 3, int)  # default 3 pending aktif pada strict/loose-off (0 = unlimited)
 MAX_TRADES_PER_DAY = _env_cfg("MAX_TRADES_PER_DAY", 3, int)
+IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK = _env_cfg("IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK", False, bool)
 
 REQUIRE_STOP_LOSS = _env_cfg("REQUIRE_STOP_LOSS", True, bool)
 REQUIRE_TAKE_PROFIT = _env_cfg("REQUIRE_TAKE_PROFIT", True, bool)
@@ -849,6 +850,7 @@ def _build_auto_trading_config() -> dict:
         "MAX_ACTIVE_POSITIONS": _env_cfg("MAX_ACTIVE_POSITIONS", 1, int),
         "MAX_ACTIVE_PENDING_ORDERS": _env_cfg("MAX_ACTIVE_PENDING_ORDERS", 3, int),
         "MAX_TRADES_PER_DAY": _env_cfg("MAX_TRADES_PER_DAY", 3, int),
+        "IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK": _env_cfg("IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK", False, bool),
         "MAX_CANDIDATE_ZONES_PER_CYCLE": max(12, _env_cfg("MAX_CANDIDATE_ZONES_PER_CYCLE", 24, int)),
         "REQUIRE_STOP_LOSS": _env_cfg("REQUIRE_STOP_LOSS", True, bool),
         "REQUIRE_TAKE_PROFIT": _env_cfg("REQUIRE_TAKE_PROFIT", True, bool),

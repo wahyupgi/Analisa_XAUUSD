@@ -24,19 +24,32 @@ if ROOT_DIR not in sys.path:
 from modules.adaptive_entry_engine import (
     compute_midzone_scalp_levels,
     compute_setup_sl_tp_levels,
+    evaluate_entry_paths_for_zone,
     validate_tp_against_structure,
 )
 from modules.analisis_teknikal import deteksi_institusi_dan_ranging
-from modules.config import get_auto_trading_config
+from modules.config import SCANNER_MAGIC_NUMBER, get_auto_trading_config
+from modules.dynamic_lot_manager import select_target_lot
 from modules.execution_journal import ExecutionJournal
-from modules.execution_monitor import AutoExecutionMonitor
-from modules.execution_state import ExecutionStateManager, STATE_POSITION_ACTIVE
+from modules.execution_monitor import AutoExecutionMonitor, _extract_portfolio_blocker
+from modules.execution_state import (
+    ExecutionStateManager,
+    REASON_PRICE_LEFT_ENTRY_RANGE,
+    REASON_UNPROTECTED_POSITION_NO_SL,
+    STATE_POSITION_ACTIVE,
+)
 from modules.mt5_conn import tambah_indikator
 from modules.orderflow_proxy import format_orderflow_summary
 from modules.probability_engine import format_probability_summary
+from modules.risk_manager import compute_effective_risk_budget, evaluate_portfolio_risk_and_daily_limits
 from modules.smart_monitor_report import format_smart_monitor_dashboard, format_smart_monitor_report
 from modules.us_news_radar import _score_and_classify_article, news_risk
-from modules.utils import evaluate_trade_plan_lifecycle
+from modules.utils import (
+    _ACTIVE_TRADE_PLAN_FOCUS,
+    build_shared_trade_plan,
+    evaluate_trade_plan_lifecycle,
+    resolve_trade_plan_focus,
+)
 from modules.zone_scanner import Zone
 from tests.test_adaptive_auto_trading import MockMT5
 
@@ -418,40 +431,42 @@ class TestScannerAuditFixes(unittest.TestCase):
                 "pending_without_sl": 0,
                 "floating_pnl": 0.0,
             },
-            "scan": {
-                "current_price": 3772.71,
-                "htf_context": {"H4": "NETRAL", "H1": "BEARISH", "m30_status": "CONFLICT", "has_conflict": True},
-            },
-            "decision": {
-                "signal": "WAIT",
-                "entry_signal": "WAIT",
-                "reason": "HTF_CONFLICT",
-                "trigger": "UNCONFIRMED",
-                "htf_conflict": True,
-                "best_trade_plan": {
-                    "source": "SNR",
-                    "zone_id": "SNR_M30_RES_2026",
-                    "timeframe": "M30",
-                    "zone_type": "RESISTANCE",
-                    "direction": "SELL",
-                    "grade": "A",
-                    "score": 82.4,
-                    "zone_low": 3781.28,
-                    "zone_high": 3784.57,
-                    "planned_entry": 3782.93,
-                    "entry": 3782.93,
-                    "setup_sl": 3786.90,
-                    "sl": 3786.90,
-                    "struct_inv": 3784.57,
-                    "tp1": 3777.00,
-                    "tp2": 0.0,
-                    "rr1": 1.49,
-                    "planned_rr1": 1.49,
-                    "status": "READY",
-                    "setup_status": "PENDING_READY",
-                    "zone_status": "ACTIVE",
-                    "entry_method": "PENDING_LIMIT",
-                    "is_midzone_limit": True,
+            "smc": {
+                "scan_result": {
+                    "current_price": 3772.71,
+                    "htf_context": {"H4": "NETRAL", "H1": "BEARISH", "m30_status": "CONFLICT", "has_conflict": True},
+                },
+                "decision": {
+                    "signal": "WAIT",
+                    "entry_signal": "WAIT",
+                    "reason": "HTF_CONFLICT",
+                    "trigger": "UNCONFIRMED",
+                    "htf_conflict": True,
+                    "best_trade_plan": {
+                        "source": "SNR",
+                        "zone_id": "SNR_M30_RES_2026",
+                        "timeframe": "M30",
+                        "zone_type": "RESISTANCE",
+                        "direction": "SELL",
+                        "grade": "A",
+                        "score": 82.4,
+                        "zone_low": 3781.28,
+                        "zone_high": 3784.57,
+                        "planned_entry": 3782.93,
+                        "entry": 3782.93,
+                        "setup_sl": 3786.90,
+                        "sl": 3786.90,
+                        "struct_inv": 3784.57,
+                        "tp1": 3777.00,
+                        "tp2": 0.0,
+                        "rr1": 1.49,
+                        "planned_rr1": 1.49,
+                        "status": "READY",
+                        "setup_status": "PENDING_READY",
+                        "zone_status": "ACTIVE",
+                        "entry_method": "PENDING_LIMIT",
+                        "is_midzone_limit": True,
+                    },
                 },
             },
             "auto_execution": {
@@ -480,29 +495,42 @@ class TestScannerAuditFixes(unittest.TestCase):
                 },
             },
         }
-        dash = format_smart_monitor_dashboard(base_cycle)
-        rep = format_smart_monitor_report(base_cycle)
-        for out_txt in (dash, rep):
-            self.assertNotIn("AMAN |", out_txt)
-            self.assertIn("RISK BLOCKED:", out_txt)
-            self.assertIn("MAX_TRADES_PER_DAY", out_txt)
-            self.assertIn("EXEC_BLOCKED:MAX_TRADES_PER_DAY", out_txt)
+        from unittest.mock import patch
+        import modules.utils as _u_mod
+        saved_focus = dict(_u_mod._ACTIVE_TRADE_PLAN_FOCUS)
+        saved_prev = dict(_u_mod._PREVIOUS_TRADE_PLANS)
+        _u_mod._ACTIVE_TRADE_PLAN_FOCUS.pop("UNIFIED", None)
+        _u_mod._PREVIOUS_TRADE_PLANS.pop("UNIFIED", None)
+        try:
+            with patch.object(_u_mod, "_load_trade_plan_state_once", return_value=None), patch.object(_u_mod, "_save_trade_plan_state", return_value=None):
+                dash = format_smart_monitor_dashboard(base_cycle)
+                rep = format_smart_monitor_report(base_cycle)
+                for out_txt in (dash, rep):
+                    self.assertNotIn("AMAN |", out_txt)
+                    self.assertIn("RISK BLOCKED:", out_txt)
+                    self.assertIn("MAX_TRADES_PER_DAY", out_txt)
+                    self.assertIn("EXEC_BLOCKED:MAX_TRADES_PER_DAY", out_txt)
 
-        # Tanpa portfolio blocker, tetapi ada limit plan READY -> tampilkan LIMIT READY di ENTRY STATUS & WASPADA untuk News/DD
-        cyc_unblk = dict(base_cycle)
-        cyc_unblk["auto_execution"] = {
-            "auto_trading": False,
-            "trading_mode": "SCANNER_ONLY",
-            "portfolio_risk": {"daily_loss_pct": 2.52, "max_daily_loss_pct": 5.0, "trades_today": 1},
-            "portfolio_blocker": None,
-            "best_evaluation": base_cycle["auto_execution"]["best_evaluation"],
-        }
-        dash2 = format_smart_monitor_dashboard(cyc_unblk)
-        self.assertIn("NO MARKET ENTRY", dash2)
-        self.assertIn("LIMIT READY @ 3782.93", dash2)
-        self.assertIn("WASPADA (", dash2)
-        self.assertIn("NEWS:HIGH", dash2)
-        self.assertIn("DailyDD:-2.52%", dash2)
+                # Tanpa portfolio blocker, tetapi ada limit plan READY -> tampilkan LIMIT READY di ENTRY STATUS & WASPADA untuk News/DD
+                cyc_unblk = dict(base_cycle)
+                cyc_unblk["auto_execution"] = {
+                    "auto_trading": False,
+                    "trading_mode": "SCANNER_ONLY",
+                    "portfolio_risk": {"daily_loss_pct": 2.52, "max_daily_loss_pct": 5.0, "trades_today": 1},
+                    "portfolio_blocker": None,
+                    "best_evaluation": base_cycle["auto_execution"]["best_evaluation"],
+                }
+                dash2 = format_smart_monitor_dashboard(cyc_unblk)
+                self.assertIn("NO MARKET ENTRY", dash2)
+                self.assertIn("LIMIT READY @ 3782.93", dash2)
+                self.assertIn("WASPADA (", dash2)
+                self.assertIn("NEWS:HIGH", dash2)
+                self.assertIn("DailyDD:-2.52%", dash2)
+        finally:
+            _u_mod._ACTIVE_TRADE_PLAN_FOCUS.clear()
+            _u_mod._ACTIVE_TRADE_PLAN_FOCUS.update(saved_focus)
+            _u_mod._PREVIOUS_TRADE_PLANS.clear()
+            _u_mod._PREVIOUS_TRADE_PLANS.update(saved_prev)
 
     # 7. Order Flow OHLC labeled as Proxy
     def test_07_orderflow_ohlc_labeled_proxy(self):
@@ -517,6 +545,146 @@ class TestScannerAuditFixes(unittest.TestCase):
         df = _make_m5_df(rows=30)
         res = deteksi_institusi_dan_ranging(df, df["ATR14"].values)
         self.assertIn("OHLC Proxy", str(res))
+
+    # 8. Pending lot 0.02 + Midzone live_inside fall-through + Far stale focus release
+    def test_08_pending_lot_002_midzone_fallthrough_and_far_focus_release(self):
+        cfg_lot = {
+            **get_auto_trading_config(),
+            "LOT_STANDARD": 0.02,
+            "EARLY_PENDING_MAX_LOT": 0.02,
+            "MAX_LOT": 0.03,
+        }
+        z_ep = {
+            "zone_id": "Z_EP_002",
+            "zone_type": "DEMAND",
+            "timeframe": "H1",
+            "score": 80.0,
+            "is_valid": True,
+            "is_broken": False,
+            "status": "ACTIVE",
+        }
+        self.assertEqual(select_target_lot(z_ep, "EARLY_PENDING", cfg=cfg_lot), 0.02)
+
+        # Midzone: harga sedang di dalam zona melewati titik tengah (3725.13) -> jangan return PRICE_LEFT_ENTRY_RANGE saat live_inside
+        z_mz = Zone(
+            zone_id="SNR_H4_SUP_MZ_FALL",
+            symbol="XAUUSDc",
+            timeframe="H4",
+            zone_type="DEMAND",
+            price_low=3720.0,
+            price_high=3730.0,
+            midpoint=3725.0,
+            score=76.6,
+            grade="B",
+            origin_bos={"tipe": "SNR_STRUCTURE", "arah": "bull"},
+            fvg_confirmation=None,
+            displacement_strength=1.5,
+            freshness="FRESH",
+            touch_count=0,
+            liquidity_sweep_status="NONE",
+            invalidation_price=3720.0,
+            is_valid=True,
+            rejection_reason="",
+        )
+        df_m5 = _make_m5_df(rows=40, base_price=3723.0)
+        ep_res = evaluate_entry_paths_for_zone(
+            z_mz,
+            frames={"M5": df_m5},
+            current_price=3723.0,
+            bid=3722.9,
+            ask=3723.1,
+            spread=0.2,
+            htf_bias="BULLISH",
+            h1_bias="BEARISH",
+            m30_status="CONFLICT",
+            has_htf_conflict=True,
+            cfg={**get_auto_trading_config(), "CONFLICT_MIDZONE_LIMIT_ENABLED": True, "SL_JARAK_MAKS": 15.0, "AMD_EARLY_PENDING_GUARD_ENABLED": False, "ORDERFLOW_EARLY_PENDING_GUARD_ENABLED": False},
+        )
+        self.assertNotEqual(ep_res.get("reason_code"), REASON_PRICE_LEFT_ENTRY_RANGE)
+        self.assertEqual(ep_res.get("entry_mode"), "ADAPTIVE_ENTRY")
+
+        # Stale focus > 43 USD jauh dari harga live -> otomatis dilepas
+        scope_test = "TEST_FAR_SCOPE"
+        _ACTIVE_TRADE_PLAN_FOCUS.pop(scope_test, None)
+        far_plan = build_shared_trade_plan(
+            source="SNR",
+            zone_id="SNR_OLD_FAR_TEST",
+            timeframe="M30",
+            zone_type="RESISTANCE",
+            direction="SELL",
+            grade="A",
+            score=82.4,
+            lo=3781.28,
+            hi=3784.57,
+            struct_inv=3784.57,
+            live_price=3772.0,
+            bid=3771.9,
+            ask=3772.1,
+            spread=0.2,
+            min_rr=1.0,
+            early_pending_plan={"entry": 3782.93, "sl": 3786.50, "tp1": 3777.00, "tp2": 0.0, "ready": True, "is_midzone_limit": True},
+        )
+        _ACTIVE_TRADE_PLAN_FOCUS[scope_test] = far_plan
+        try:
+            res_far = resolve_trade_plan_focus([], scope=scope_test, live_price=3660.74, bid=3660.64, ask=3660.84)
+            self.assertEqual(res_far.get("status"), "NO_ACTIVE_PLAN")
+            self.assertEqual(res_far.get("reason"), "DISTANCE_FILTER (FAR_ZONE)")
+        finally:
+            _ACTIVE_TRADE_PLAN_FOCUS.pop(scope_test, None)
+
+    # 9. Isolasi posisi manual dari risk gating auto trading (IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK)
+    def test_09_ignore_manual_positions_in_auto_risk(self):
+        mt5 = MockMT5(
+            trade_mode=MockMT5.ACCOUNT_TRADE_MODE_REAL,
+            currency="IDC",
+            balance=10_000_000.0,
+            equity=10_000_000.0,
+            bid=3670.0,
+            ask=3670.2,
+        )
+        # 3 posisi manual tanpa SL dengan floating loss -4,200,000 IDC
+        for i in range(3):
+            mt5.positions.append(SimpleNamespace(
+                ticket=70001 + i, symbol="XAUUSDc", type=MockMT5.ORDER_TYPE_BUY, volume=0.02,
+                price_open=3740.0, sl=0.0, tp=0.0, profit=-1_400_000.0, swap=0.0, commission=0.0,
+                magic=0, comment="Manual user trade",
+            ))
+
+        sm = ExecutionStateManager(state_file=self.state_file, auto_load=False)
+        cfg_iso = {
+            **get_auto_trading_config(),
+            "IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK": True,
+            "MAX_DAILY_LOSS_PERCENT": 5.0,
+            "MAX_TOTAL_EXPOSURE_PERCENT": 5.0,
+            "SCANNER_MAGIC_NUMBER": SCANNER_MAGIC_NUMBER,
+        }
+        port_iso = evaluate_portfolio_risk_and_daily_limits(mt5, sm, symbol="XAUUSDc", cfg=cfg_iso)
+        self.assertEqual(port_iso["manual_positions_count"], 3)
+        self.assertEqual(port_iso["daily_loss_pct"], 0.0)
+        self.assertFalse(port_iso["daily_loss_limit_reached"])
+        self.assertEqual(port_iso["open_exposure_pct"], 0.0)
+        self.assertIsNone(_extract_portfolio_blocker(port_iso, cfg_iso))
+        bud_iso = compute_effective_risk_budget("EARLY_PENDING", port_iso, cfg=cfg_iso, is_pending_order=True)
+        self.assertTrue(bud_iso["allowed"], msg=str(bud_iso))
+
+        # Bila posisi SCANNER tidak punya SL -> WAJIB tetap blokir!
+        mt5.positions.append(SimpleNamespace(
+            ticket=80001, symbol="XAUUSDc", type=MockMT5.ORDER_TYPE_SELL, volume=0.02,
+            price_open=3670.0, sl=0.0, tp=0.0, profit=0.0, swap=0.0, commission=0.0,
+            magic=SCANNER_MAGIC_NUMBER, comment="SMC_TEST_NOSL",
+        ))
+        port_sc_nosl = evaluate_portfolio_risk_and_daily_limits(mt5, sm, symbol="XAUUSDc", cfg=cfg_iso)
+        bud_sc_nosl = compute_effective_risk_budget("EARLY_PENDING", port_sc_nosl, cfg=cfg_iso, is_pending_order=True)
+        self.assertFalse(bud_sc_nosl["allowed"])
+        self.assertEqual(bud_sc_nosl["reason_code"], REASON_UNPROTECTED_POSITION_NO_SL)
+
+        # Dengan mode default False -> posisi manual tanpa SL tetap memblokir
+        mt5.positions.pop()
+        cfg_strict = {**cfg_iso, "IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK": False}
+        port_strict = evaluate_portfolio_risk_and_daily_limits(mt5, sm, symbol="XAUUSDc", cfg=cfg_strict)
+        bud_strict = compute_effective_risk_budget("EARLY_PENDING", port_strict, cfg=cfg_strict, is_pending_order=True)
+        self.assertFalse(bud_strict["allowed"])
+        self.assertEqual(bud_strict["reason_code"], REASON_UNPROTECTED_POSITION_NO_SL)
 
 
 if __name__ == "__main__":

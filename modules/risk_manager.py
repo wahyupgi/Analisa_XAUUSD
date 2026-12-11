@@ -307,12 +307,15 @@ def evaluate_portfolio_risk_and_daily_limits(
     scanner_orders: List[Any] = []
     manual_orders: List[Any] = []
 
+    ignore_manual = bool(conf.get("IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK", False))
+
     total_open_risk = 0.0
     scanner_open_risk = 0.0
     manual_open_risk = 0.0
     unbounded_manual_count = 0
     scanner_without_sl_tickets: List[int] = []
     total_floating_net = 0.0
+    scanner_floating_net = 0.0
 
     for p in positions:
         p_magic = int(getattr(p, "magic", 0) or 0)
@@ -327,7 +330,8 @@ def evaluate_portfolio_risk_and_daily_limits(
         p_prof = float(getattr(p, "profit", 0.0) or 0.0)
         p_swap = float(getattr(p, "swap", 0.0) or 0.0)
         p_comm = float(getattr(p, "commission", 0.0) or 0.0)
-        total_floating_net += (p_prof + p_swap + p_comm)
+        p_net = p_prof + p_swap + p_comm
+        total_floating_net += p_net
 
         r_nom, unb = _estimate_single_item_risk(
             mt5_api, p_type, p_sym, p_vol, p_open, p_sl, fallback_sl_distance=sl_fallback
@@ -336,6 +340,7 @@ def evaluate_portfolio_risk_and_daily_limits(
         if is_scanner:
             scanner_positions.append(p)
             scanner_open_risk += r_nom
+            scanner_floating_net += p_net
             if p_sl <= 0.0 and p_tkt > 0:
                 scanner_without_sl_tickets.append(p_tkt)
         else:
@@ -498,6 +503,8 @@ def evaluate_portfolio_risk_and_daily_limits(
                         seen_in_pos.add(pid)
                         mt5_scanner_entries_today += 1
                 if d_entry in entry_out_set or d_entry == -1:
+                    if ignore_manual and not (d_magic == magic or d_cmt.startswith("SMC_")):
+                        continue
                     net_d = (
                         float(getattr(d, "profit", 0.0) or 0.0)
                         + float(getattr(d, "commission", 0.0) or 0.0)
@@ -509,10 +516,13 @@ def evaluate_portfolio_risk_and_daily_limits(
         except Exception:
             pass
 
+    eff_floating_net = scanner_floating_net if ignore_manual else total_floating_net
+    eff_open_risk = scanner_open_risk if ignore_manual else total_open_risk
+
     if state_mgr is not None:
         daily_state = state_mgr.sync_daily_metrics_from_mt5(
             mt5_realized_pnl=mt5_realized_today if mt5_deal_ids else None,
-            mt5_floating_pnl=total_floating_net,
+            mt5_floating_pnl=eff_floating_net,
             mt5_deal_ids=mt5_deal_ids,
             mt5_trades_opened_today=mt5_scanner_entries_today,
             current_balance=balance,
@@ -530,12 +540,12 @@ def evaluate_portfolio_risk_and_daily_limits(
     if ref_base <= 0:
         ref_base = equity if equity > 0 else balance
 
-    # Daily loss mencakup realized loss + floating loss aktual (termasuk komisi & swap)
-    floating_loss_component = min(0.0, total_floating_net)
+    # Daily loss mencakup realized loss + floating loss aktual (hanya auto/scanner bila IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK=true)
+    floating_loss_component = min(0.0, eff_floating_net)
     net_daily_pnl = eff_realized_pnl + floating_loss_component
     daily_loss_nominal = abs(min(0.0, net_daily_pnl))
     daily_loss_pct = (daily_loss_nominal / ref_base * 100.0) if ref_base > 0 else 0.0
-    open_exposure_pct = (total_open_risk / equity * 100.0) if equity > 0 else 0.0
+    open_exposure_pct = (eff_open_risk / equity * 100.0) if equity > 0 else 0.0
 
     max_daily_loss_pct = float(conf.get("MAX_DAILY_LOSS_PERCENT", 2.0))
     max_total_exp_pct = float(conf.get("MAX_TOTAL_EXPOSURE_PERCENT", 1.0))
@@ -563,7 +573,9 @@ def evaluate_portfolio_risk_and_daily_limits(
         "manual_open_risk_nominal": round(manual_open_risk, 4),
         "open_exposure_pct": round(open_exposure_pct, 4),
         "realized_pnl_today": round(eff_realized_pnl, 4),
-        "floating_pnl_net": round(total_floating_net, 4),
+        "floating_pnl_net": round(eff_floating_net, 4),
+        "scanner_floating_pnl_net": round(scanner_floating_net, 4),
+        "ignore_manual_positions": ignore_manual,
         "daily_loss_nominal": round(daily_loss_nominal, 4),
         "daily_loss_pct": round(daily_loss_pct, 4),
         "trades_today": trades_today,
@@ -593,8 +605,9 @@ def compute_effective_risk_budget(
     equity = float(portfolio_risk.get("equity") or 0.0)
     ref_base = float(portfolio_risk.get("reference_daily_base") or equity)
 
-    # Blokir order baru apabila masih terdapat posisi terbuka tanpa Stop Loss (risiko unbounded)
-    if (portfolio_risk.get("scanner_without_sl_tickets") or []) or int(portfolio_risk.get("unbounded_manual_count") or 0) > 0:
+    # Blokir order baru apabila masih terdapat posisi terbuka tanpa Stop Loss (kecuali posisi manual bila IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK=true)
+    ignore_manual = bool(conf.get("IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK", portfolio_risk.get("ignore_manual_positions", False)))
+    if (portfolio_risk.get("scanner_without_sl_tickets") or []) or ((not ignore_manual) and int(portfolio_risk.get("unbounded_manual_count") or 0) > 0):
         return {
             "allowed": False,
             "reason_code": REASON_UNPROTECTED_POSITION_NO_SL,
@@ -695,7 +708,11 @@ def compute_effective_risk_budget(
     max_exp_pct = float(conf.get("MAX_TOTAL_EXPOSURE_PERCENT", 1.0))
     max_daily_pct = float(conf.get("MAX_DAILY_LOSS_PERCENT", 2.0))
 
-    rem_exp_nominal = max(0.0, (equity * max_exp_pct / 100.0) - float(portfolio_risk.get("total_open_risk_nominal") or 0.0))
+    used_open_risk = float(
+        (portfolio_risk.get("scanner_open_risk_nominal") if ignore_manual else portfolio_risk.get("total_open_risk_nominal"))
+        or 0.0
+    )
+    rem_exp_nominal = max(0.0, (equity * max_exp_pct / 100.0) - used_open_risk)
     rem_daily_nominal = max(0.0, (ref_base * max_daily_pct / 100.0) - float(portfolio_risk.get("daily_loss_nominal") or 0.0))
     mode_nominal = equity * min(mode_risk_pct, max_trade_pct) / 100.0
 

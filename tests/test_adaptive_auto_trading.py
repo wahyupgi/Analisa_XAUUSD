@@ -555,6 +555,7 @@ class TestAdaptiveAutoTrading40Scenarios(unittest.TestCase):
             "MAX_TRADES_PER_DAY": 3,
             "MAX_ACTIVE_POSITIONS": 1,
             "MAX_ACTIVE_PENDING_ORDERS": 3,
+            "IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK": False,
         })
         self.news_ok = {"blackout": False, "status": "READY", "age_seconds": 10.0}
         self.df_m5_rej = _build_m5_df_with_bearish_rejection()

@@ -1232,7 +1232,7 @@ def evaluate_entry_paths_for_zone(
                         "invalidation_price": mid_lvls["invalidation_price"],
                     },
                 }
-            if not limit_side_valid:
+            if not limit_side_valid and not (touch.get("live_inside") and (adaptive_en or confirmed_en)):
                 return {
                     "entry_mode": "EARLY_PENDING",
                     "sub_mode": "CONFLICT_MIDZONE_LIMIT",

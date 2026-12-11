@@ -3140,6 +3140,49 @@ def resolve_trade_plan_focus(
         cur_rsn = str((updated_focus or {}).get("reason") or "").strip()
 
         if isinstance(updated_focus, dict) and cur_st in _ACTIVE_FOCUS_STATUSES:
+            # Release otomatis fokus lama (non-FILLED) yang sudah terlalu jauh melampaui batas pending (agar tidak nyangkut di zona lama)
+            if cur_st != "FILLED" and not updated_focus.get("mt5_fill_ticket") and live_price > 0:
+                _fz_lo = float(updated_focus.get("zone_low") or 0.0)
+                _fz_hi = float(updated_focus.get("zone_high") or 0.0)
+                if _fz_lo > 0.0 and _fz_hi >= _fz_lo:
+                    _fz_dist = 0.0 if (_fz_lo <= live_price <= _fz_hi) else min(abs(live_price - _fz_lo), abs(live_price - _fz_hi))
+                    try:
+                        from modules.config import get_auto_trading_config
+                        _ac_f = get_auto_trading_config()
+                        _max_f_dist = max(
+                            43.0,
+                            float(_ac_f.get("PENDING_MAX_DISTANCE_USD", 40.0)) + float(_ac_f.get("PENDING_CANCEL_HYSTERESIS_USD", 3.0)),
+                        )
+                    except Exception:
+                        _max_f_dist = 43.0
+                    if _fz_dist > _max_f_dist:
+                        _arch_far = _archive_trade_plan(scope_k, updated_focus, "DISTANCE_FILTER (FAR_ZONE)")
+                        _ACTIVE_TRADE_PLAN_FOCUS.pop(scope_k, None)
+                        _next_far_pool = [
+                            p for p in dir_qualified_pool
+                            if f"{str(p.get('source') or '').upper()}:{str(p.get('zone_id') or '').strip()}" != pf_key
+                        ]
+                        _next_far = select_best_trade_plan(_next_far_pool, direction=norm_dir, allow_rejected=False) if _next_far_pool else None
+                        if isinstance(_next_far, dict):
+                            _chosen_far = dict(_next_far)
+                            _chosen_far["previous_plan"] = _arch_far
+                            _attach_switch_notice(_chosen_far, pf_src, pf_zid, "PREV_FAR_ZONE")
+                            _attach_selection_summary(_chosen_far, held_focus=False)
+                            _ACTIVE_TRADE_PLAN_FOCUS[scope_k] = _chosen_far
+                            _save_trade_plan_state()
+                            return _chosen_far
+                        _save_trade_plan_state()
+                        return {
+                            "source": scope_k,
+                            "zone_id": "",
+                            "setup_version": 1,
+                            "status": "NO_ACTIVE_PLAN",
+                            "reason": "DISTANCE_FILTER (FAR_ZONE)",
+                            "live_price": round(float(live_price), 2),
+                            "previous_plan": _arch_far if isinstance(_arch_far, dict) else None,
+                            "rejected_diagnostic": best_rejected,
+                            "is_executable": False,
+                        }
             # Jika fokus lama SUSPENDED/BREAKOUT_PENDING (belum eligible), pindah jika ada kandidat qualified lain
             if cur_st in _SUSPENDED_FOCUS_STATUSES:
                 repl_pool = [

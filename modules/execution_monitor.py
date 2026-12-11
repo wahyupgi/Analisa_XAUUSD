@@ -744,7 +744,8 @@ def _extract_portfolio_blocker(
     if not isinstance(portfolio_risk, dict) or not portfolio_risk:
         return None
     conf = cfg if isinstance(cfg, dict) else {}
-    if (portfolio_risk.get("scanner_without_sl_tickets") or []) or int(portfolio_risk.get("unbounded_manual_count") or 0) > 0:
+    ignore_manual = bool(conf.get("IGNORE_MANUAL_POSITIONS_IN_AUTO_RISK", portfolio_risk.get("ignore_manual_positions", False)))
+    if (portfolio_risk.get("scanner_without_sl_tickets") or []) or ((not ignore_manual) and int(portfolio_risk.get("unbounded_manual_count") or 0) > 0):
         return {"code": REASON_UNPROTECTED_POSITION_NO_SL, "text": "Posisi aktif tanpa SL"}
     if portfolio_risk.get("daily_loss_limit_reached"):
         return {

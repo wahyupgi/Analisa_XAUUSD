@@ -4,6 +4,7 @@ modules/terminal_ui.py
 Formatter warna terminal terpusat berbasis Rich (UI-only, aman untuk TTY interaktif & fallback polos).
 """
 import builtins
+import io
 import os
 import re
 import shutil
@@ -113,18 +114,63 @@ def should_use_color(stream=None) -> bool:
         return False
 
 
+def _is_windows_conhost() -> bool:
+    """True jika berjalan di console klasik Windows (conhost.exe / CMD), bukan Windows Terminal/VSCode/ConEmu."""
+    if os.name != "nt":
+        return False
+    for env_key in ("WT_SESSION", "TERM_PROGRAM", "ConEmuPID", "ANSICON"):
+        if os.environ.get(env_key, "").strip():
+            return False
+    return True
+
+
 def _get_console(target):
     global _CONSOLE_STREAM, _CONSOLE_INSTANCE
-    if _CONSOLE_INSTANCE is None or _CONSOLE_STREAM is not target:
+    vt_ok = False
+    if os.name == "nt":
+        try:
+            is_tty = bool(target is not None and callable(getattr(target, "isatty", None)) and target.isatty())
+        except Exception:
+            is_tty = False
+        if is_tty:
+            vt_ok = _enable_windows_ansi()
+    if (
+        _CONSOLE_INSTANCE is None
+        or _CONSOLE_STREAM is not target
+        or (vt_ok and getattr(_CONSOLE_INSTANCE, "legacy_windows", False))
+    ):
         _CONSOLE_STREAM = target
-        _CONSOLE_INSTANCE = Console(
-            file=target,
+        kwargs = {
+            "file": target,
+            "highlight": False,
+            "markup": False,
+            "soft_wrap": True,
+            "no_color": False,
+        }
+        if vt_ok:
+            kwargs["legacy_windows"] = False
+        _CONSOLE_INSTANCE = Console(**kwargs)
+    return _CONSOLE_INSTANCE
+
+
+def _render_rich_to_ansi_lines(renderable, width: int, color_system: str = "standard"):
+    """Konversi Rich Text menjadi daftar baris ANSI SGR agar bisa ditulis dalam 1 buffer tanpa flicker."""
+    if _RICH_AVAILABLE and Console is not None and isinstance(renderable, Text):
+        buf = io.StringIO()
+        con = Console(
+            file=buf,
+            force_terminal=True,
+            legacy_windows=False,
+            color_system=color_system,
             highlight=False,
             markup=False,
             soft_wrap=True,
-            no_color=False,
+            width=max(int(width or 80), 200),
         )
-    return _CONSOLE_INSTANCE
+        con.print(renderable, end="")
+        raw = buf.getvalue()
+        return raw.split("\n") if raw else [""]
+    return str(renderable).splitlines()
 
 
 def _classify_header_style(stripped: str):
@@ -618,13 +664,26 @@ class LiveTerminalDashboard:
         self._use_ansi_live = bool(self.supports_live and not self._use_rich_live)
         self._ansi_lines = 0
         self._ansi_width = 0
+        self._cursor_hidden = False
+        self._last_styled_lines = []
         self._rendered_once = False
         self._last_text = ""
         self._last_render_sig = None
 
     def start(self) -> None:
-        if self.supports_live:
-            _enable_windows_ansi()
+        vt_ok = _enable_windows_ansi() if self.supports_live else False
+        if self.supports_live and _is_windows_conhost() and vt_ok:
+            # Pada CMD Windows klasik (conhost.exe), hindari erase-per-baris Rich Live yang menyebabkan kedip/buka-tutup;
+            # gunakan 1x buffered ANSI frame overwrite dengan kursor disembunyikan.
+            self._use_rich_live = False
+            self._use_ansi_live = True
+            try:
+                self.stream.write("\x1b[?25l")
+                self.stream.flush()
+                self._cursor_hidden = True
+            except Exception:
+                self._cursor_hidden = False
+            return
         if self._use_rich_live and self._live is None:
             try:
                 console = _get_console(self.stream)
@@ -639,7 +698,7 @@ class LiveTerminalDashboard:
             except Exception:
                 self._live = None
                 self._use_rich_live = False
-                self._use_ansi_live = _enable_windows_ansi() and self.supports_live
+                self._use_ansi_live = bool(vt_ok and self.supports_live)
                 self.supports_live = self._use_ansi_live
 
     def update(self, dashboard_text: str, force_print_fallback: bool = False, widget_meta=None) -> None:
@@ -672,27 +731,43 @@ class LiveTerminalDashboard:
         if self._use_ansi_live:
             try:
                 plain_lines = text.splitlines()
-                styled_lines = (
-                    build_tradingview_dashboard_renderable(text, widget_meta=meta, stream=self.stream, ansi_mode=True)
-                    if meta else plain_lines
-                )
-                pad_w = min(w, max(self._ansi_width, max((len(ln) for ln in plain_lines), default=0)))
-                if self._rendered_once and self._ansi_lines > 0:
-                    # Gunakan CUU (\x1b[nA) + CR (\r) dan padding spasi agar kompatibel penuh di terminal Windows
-                    self.stream.write(f"\x1b[{self._ansi_lines}A\r")
-                total_rows = max(len(plain_lines), self._ansi_lines)
-                buf = []
-                for idx in range(total_rows):
-                    p_ln = plain_lines[idx] if idx < len(plain_lines) else ""
-                    s_ln = styled_lines[idx] if idx < len(styled_lines) else ""
-                    extra_sp = " " * max(0, pad_w - len(p_ln))
-                    buf.append(s_ln + extra_sp)
-                self.stream.write("\n".join(buf) + "\n")
+                max_rows = max(6, get_terminal_height() - 1)
+                if len(plain_lines) > max_rows:
+                    trunc_note = "... (perbesar tinggi jendela terminal untuk melihat semua baris)"
+                    plain_lines = plain_lines[: max_rows - 1] + [trunc_note[: max(16, w)]]
+                    clamped_text = "\n".join(plain_lines)
+                else:
+                    clamped_text = text
+
+                if should_use_color(self.stream) and _RICH_AVAILABLE:
+                    renderable = build_tradingview_dashboard_renderable(
+                        clamped_text, widget_meta=meta, stream=self.stream, ansi_mode=False
+                    )
+                    styled_lines = _render_rich_to_ansi_lines(renderable, width=w)
+                    if len(styled_lines) != len(plain_lines):
+                        styled_lines = (styled_lines + [""] * len(plain_lines))[: len(plain_lines)]
+                else:
+                    styled_lines = (
+                        build_tradingview_dashboard_renderable(
+                            clamped_text, widget_meta=meta, stream=self.stream, ansi_mode=True
+                        )
+                        if meta else plain_lines
+                    )
+
+                total_rows = max(len(styled_lines), self._ansi_lines)
+                prefix = f"\x1b[{self._ansi_lines}A\r" if (self._rendered_once and self._ansi_lines > 0) else ""
+                buf = [
+                    (styled_lines[idx] if idx < len(styled_lines) else "") + "\x1b[0m\x1b[K"
+                    for idx in range(total_rows)
+                ]
+                frame = prefix + "\n".join(buf) + "\n"
+                self.stream.write(frame)
                 self.stream.flush()
                 self._ansi_lines = total_rows
-                self._ansi_width = pad_w
+                self._ansi_width = min(w, max((len(ln) for ln in plain_lines), default=0))
+                self._last_styled_lines = list(styled_lines)
                 self._rendered_once = True
-                self._last_text = text
+                self._last_text = clamped_text
                 self._last_render_sig = render_sig
                 return
             except Exception:
@@ -735,21 +810,32 @@ class LiveTerminalDashboard:
                 pass
         if self._use_ansi_live and self._rendered_once and self._ansi_lines > 0:
             try:
-                w = get_terminal_width()
-                self.stream.write(f"\x1b[{self._ansi_lines}A\r")
-                self.stream.write(msg.ljust(min(w, max(self._ansi_width, len(msg)))) + "\n")
-                lines = self._last_text.splitlines()
-                pad_w = min(w, max(self._ansi_width, max((len(ln) for ln in lines), default=0)))
-                self.stream.write("\n".join(ln.ljust(pad_w) if len(ln) < pad_w else ln for ln in lines) + "\n")
+                if should_use_color(self.stream) and _RICH_AVAILABLE:
+                    ev_lines = _render_rich_to_ansi_lines(format_colored_text(msg), width=w)
+                else:
+                    ev_lines = wrapped_ev
+                dash_lines = self._last_styled_lines if self._last_styled_lines else self._last_text.splitlines()
+                frame = (
+                    f"\x1b[{self._ansi_lines}A\r"
+                    + "\n".join(ln + "\x1b[0m\x1b[K" for ln in ev_lines) + "\n"
+                    + "\n".join(ln + "\x1b[0m\x1b[K" for ln in dash_lines) + "\n"
+                )
+                self.stream.write(frame)
                 self.stream.flush()
-                self._ansi_lines = len(lines)
-                self._ansi_width = pad_w
+                self._ansi_lines = len(dash_lines)
                 return
             except Exception:
                 pass
         print_terminal(msg, file=self.stream, flush=True)
 
     def stop(self) -> None:
+        if self._cursor_hidden:
+            try:
+                self.stream.write("\x1b[?25h")
+                self.stream.flush()
+            except Exception:
+                pass
+            self._cursor_hidden = False
         if self._live is not None:
             try:
                 self._live.stop()
